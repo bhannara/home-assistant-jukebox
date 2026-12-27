@@ -17,12 +17,42 @@
  *   Example: media-source://media_source/local/music
  * - columns: positive integer for fixed grid columns in tabs mode.
  *   Omit to use the wrapping layout.
+ * - allow_reorder: enable the list order editor (default: false).
+ *   Use the sort button to enter/exit edit mode. Drag handles or use
+ *   arrow keys on focused items; links and each folder are ordered separately.
+ *   Order is saved in this browser, not in the HA configuration. New items
+ *   follow saved items; removed items are discarded on a successful refresh.
+ *   The reset button is visible only in edit mode and restores the default
+ *   order of the visible list (YAML link order or folders first, then names).
+ *   In list mode, it resets links and the current media folder only.
+ * - reorder_id: optional unique ID for independent order preferences.
+ *   Defaults to the configured speaker IDs. Cards with the same speakers
+ *   share the saved link order unless each card has a distinct reorder_id.
+ *   Set different IDs for cards with different link lists; reusing an ID
+ *   is intended only for cards that share the same ordering preferences.
  * - show_media_title: show the current media title (default: false).
  * - media_content_type: default media type for links (audio/mp4).
  *   Can be overridden per link using media_content_type or type.
  *
  * Media browsing:
  * - Supports subfolders and automatic refresh on tab entry.
+ * - On players with queue support (e.g. Music Assistant), use the
+ *   selection button to choose multiple tracks or all tracks in the
+ *   current folder. Links and subfolders are not included.
+ *   The checkbox on the selection row toggles all tracks; click the
+ *   remaining playback area or centered play icon to start playback.
+ *   On players with repeat support, toggle the repeat icon to loop the
+ *   selected tracks. Repeat is applied after queue submission, and reset
+ *   is requested on ordinary playback, non-repeating selection or Stop.
+ *   Repeat setting failures do not block playback and are reported when
+ *   unconfirmed.
+ *   Tracks are queued in visible order (replace first, then add); player
+ *   shuffle settings still apply. No separate Music Assistant library
+ *   is needed for supported Home Assistant media-source playback.
+ *   Wait until queue submission finishes before closing the dashboard.
+ *   Stop cancels further submissions and stops the selected speaker.
+ *   Queue errors are retained per speaker across tab and folder changes.
+ *   Selection is temporary and separate from the order editor.
  * - List mode refreshes configured media every 60 seconds while the
  *   card is mounted and the document is visible.
  *
@@ -44,6 +74,26 @@ class JukeboxCard extends HTMLElement {
     this._linkNames = new Map();
     this._linkIdentities = new Map();
     this._musicButtons = [];
+    this._mediaSelecting = false;
+    this._selectedMedia = new Set();
+    this._mediaRepeat = false;
+    this._repeatRequests = new Map();
+    this._playbackIntents = new Map();
+    this._mediaQueueJob = null;
+    this._mediaQueueErrors = new Map();
+    this._mediaSelectionView = null;
+    this._mediaSelectButton = null;
+    this._mediaSelectBar = null;
+    this._mediaSelectAllButton = null;
+    this._mediaPlaySelectedButton = null;
+    this._mediaRepeatButton = null;
+    this._mediaQueueStatus = null;
+    this._orderEditing = false;
+    this._orderButton = null;
+    this._orderResetButton = null;
+    this._orderDefaults = new WeakMap();
+    this._orderDrag = null;
+    this._orderFallback = new Map();
     this._musicRequest = 0;
     this._musicLoading = false;
     this._musicSignature = null;
@@ -70,6 +120,8 @@ class JukeboxCard extends HTMLElement {
   }
 
   disconnectedCallback() {
+    this._setMediaSelecting(false);
+    this._setOrderEditing(false, false);
     this._stopListRefresh();
     this._stopListHeight();
   }
@@ -233,11 +285,27 @@ class JukeboxCard extends HTMLElement {
       throw new Error('Each entity must be an entity ID string or an object with `entity` and optional `name`');
     });
 
+    this._setMediaSelecting(false);
+    if (this._mediaQueueJob) this._mediaQueueJob.cancelled = true;
+    this._playbackIntents.clear();
+    this._mediaQueueErrors.clear();
+    this._mediaSelectionView = null;
+    this._mediaSelectButton = null;
+    this._mediaSelectBar = null;
+    this._mediaSelectAllButton = null;
+    this._mediaPlaySelectedButton = null;
+    this._mediaRepeatButton = null;
+    this._mediaQueueStatus = null;
+    this._setOrderEditing(false, false);
+    this._orderButton = null;
+    this._orderResetButton = null;
+    this._stationList = null;
     this._stopListHeight();
     this._combinedMaxHeight = 300;
     this._config = {
       ...config,
       show_media_title: showMediaTitle,
+      allow_reorder: config.allow_reorder === true,
       source_layout: sourceLayout,
       media_folder: mediaFolder === null ? null : mediaFolder.trim(),
       links_tab_name: tabName(config.links_tab_name, 'Links'),
@@ -328,8 +396,12 @@ class JukeboxCard extends HTMLElement {
     const content = document.createElement('div');
     content.className = 'jukebox-content';
     const combined = this._config.source_layout === 'list';
-    content.appendChild(this._buildSpeakerTabs(validEntities));
-    if (!combined) content.appendChild(this._buildSourceTabs());
+    const speakers = this._buildSpeakerTabs(validEntities);
+    content.appendChild(combined && (this._config.allow_reorder || this._config.media_folder)
+      ? this._buildActionBar(speakers, true) : speakers);
+    if (!combined) {
+      content.appendChild(this._buildActionBar(this._buildSourceTabs()));
+    }
     content.appendChild(this._buildMediaPlayerSection());
 
     if (!combined) {
@@ -366,6 +438,7 @@ class JukeboxCard extends HTMLElement {
       button.setAttribute('role', 'tab');
       button.textContent = entry.name || state?.attributes?.friendly_name || entityId;
       button.addEventListener('click', () => {
+        if (this._selectedSpeaker !== entityId) this._setMediaSelecting(false);
         this._selectedSpeaker = entityId;
         this._update();
       });
@@ -498,6 +571,10 @@ class JukeboxCard extends HTMLElement {
   _selectMode(mode) {
     if (!this._sourceTabs || !this._radioPanel || (mode !== 'radio' && mode !== 'music')) return;
     const changed = this._mode !== mode;
+    if (changed) {
+      this._setMediaSelecting(false);
+      this._setOrderEditing(false, false);
+    }
     this._mode = mode;
     this._radioPanel.hidden = mode !== 'radio';
     this._musicPanel.hidden = mode !== 'music';
@@ -510,9 +587,380 @@ class JukeboxCard extends HTMLElement {
     this._update();
   }
 
+  _buildActionBar(tabs, speakers = false) {
+    const bar = document.createElement('div');
+    bar.className = 'jukebox-order-bar' + (speakers ? ' jukebox-order-speakers' : '');
+    const makeButton = (label, iconName, action, extraClass = '') => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'jukebox-order-toggle' + extraClass;
+      const icon = document.createElement('ha-icon');
+      icon.setAttribute('icon', iconName);
+      button.appendChild(icon);
+      button.title = label;
+      button.setAttribute('aria-label', label);
+      button.addEventListener('click', action);
+      return button;
+    };
+    bar.appendChild(tabs);
+    if (this._config.allow_reorder) {
+      const button = makeButton('Edit order', 'mdi:sort-variant',
+        () => this._setOrderEditing(!this._orderEditing));
+      button.setAttribute('aria-pressed', 'false');
+      const reset = makeButton('Reset order', 'mdi:restore',
+        () => this._resetCurrentOrder(), ' jukebox-order-reset');
+      reset.hidden = true;
+      bar.append(reset, button);
+      this._orderButton = button;
+      this._orderResetButton = reset;
+    }
+    if (this._config.media_folder) {
+      const select = makeButton('Select media', 'mdi:checkbox-marked-outline',
+        () => this._setMediaSelecting(!this._mediaSelecting), ' jukebox-media-select-toggle');
+      select.setAttribute('aria-pressed', 'false');
+      select.hidden = true;
+      bar.insertBefore(select, tabs);
+      this._mediaSelectButton = select;
+    }
+    return bar;
+  }
+
+  _setOrderEditing(editing, refresh = true) {
+    if (editing && (!this._config?.allow_reorder || this._mediaQueueJob)) return;
+    if (this._orderEditing === editing) return;
+    if (editing) this._setMediaSelecting(false);
+    if (!editing) this._finishOrderDrag(false);
+    this._orderEditing = editing;
+    this.classList.toggle('jukebox-order-editing', editing);
+    if (this._orderButton) {
+      const label = editing ? 'Done editing order' : 'Edit order';
+      this._orderButton.title = label;
+      this._orderButton.setAttribute('aria-label', label);
+      this._orderButton.setAttribute('aria-pressed', String(editing));
+      this._orderButton.firstElementChild.setAttribute('icon', editing ? 'mdi:check' : 'mdi:sort-variant');
+    }
+    if (this._orderResetButton) this._orderResetButton.hidden = !editing;
+    this.querySelectorAll('.jukebox-order-handle').forEach((handle) => {
+      this._updateOrderHandle(handle.parentElement, handle);
+    });
+    this._syncMediaSelection();
+    // A background update must not replace rows while they are being dragged.
+    if (!editing && refresh && this._config?.source_layout === 'list' && this._musicList) {
+      this._loadMusic(true);
+    }
+  }
+
+  _orderKey(folderId = null) {
+    const customId = typeof this._config.reorder_id === 'string' && this._config.reorder_id.trim();
+    const scope = customId ? ['id', customId] : ['entities', ...new Set(this._entityConfigs.map((entry) => entry.entity).sort())];
+    return 'jukebox-card:order:v1:' + JSON.stringify([
+      this._hass?.user?.id || '', scope, folderId === null ? ['links'] : ['media', folderId],
+    ]);
+  }
+
+  _readOrder(key) {
+    if (this._orderFallback.has(key)) {
+      const order = this._orderFallback.get(key);
+      if (order === null) {
+        // Complete a previously blocked reset once storage is available.
+        this._removeOrder(key);
+      }
+      return order;
+    }
+    try {
+      const raw = window.localStorage.getItem(key);
+      if (raw === null) return null;
+      const order = JSON.parse(raw);
+      return Array.isArray(order) && order.every((id) => typeof id === 'string') ? order : null;
+    } catch (_error) {
+      return null;
+    }
+  }
+
+  _writeOrder(key, order) {
+    if (!key) return;
+    try {
+      window.localStorage.setItem(key, JSON.stringify(order));
+      this._orderFallback.delete(key);
+    } catch (_error) {
+      // Storage can be unavailable in private mode or when its quota is full.
+      this._orderFallback.set(key, order.slice());
+    }
+  }
+
+  _removeOrder(key) {
+    this._orderFallback.delete(key);
+    try {
+      window.localStorage.removeItem(key);
+    } catch (_error) {
+      // A reset still applies in memory if persistent storage is unavailable.
+      this._orderFallback.set(key, null);
+    }
+  }
+
+  _orderRows(list) {
+    return Array.from(list.children).filter((row) => row.dataset.reorderId !== undefined);
+  }
+
+  _applyOrderRows(list, desired, current = this._orderRows(list)) {
+    // Reorder only misplaced rows. In particular, do not detach/reinsert
+    // buttons (and their custom elements) when the order is already correct.
+    let next = current[0] || null;
+    for (const row of desired) {
+      if (row.parentElement !== list) continue;
+      if (row === next) next = row.nextSibling;
+      else list.insertBefore(row, next);
+    }
+  }
+
+  _restoreOrder(list, key) {
+    list.dataset.orderKey = key;
+    const rows = this._orderRows(list);
+    // Capture the freshly rendered default order before applying preferences.
+    this._orderDefaults.set(list, rows);
+    const saved = this._readOrder(key);
+    if (!saved) return;
+    const positions = new Map(saved.map((id, index) => [id, index]));
+    // Unlisted rows keep their normal relative order and follow saved rows.
+    const ordered = rows.slice().sort((a, b) => (positions.get(a.dataset.reorderId) ?? saved.length) -
+      (positions.get(b.dataset.reorderId) ?? saved.length));
+    this._applyOrderRows(list, ordered, rows);
+    const current = ordered.map((row) => row.dataset.reorderId);
+    if (current.length !== saved.length || current.some((id, i) => id !== saved[i])) {
+      this._writeOrder(key, current);
+    }
+  }
+
+  _resetCurrentOrder() {
+    if (!this._orderEditing || !this._config.allow_reorder) return;
+    this._finishOrderDrag(false);
+    const combined = this._config.source_layout === 'list';
+
+    if (combined || this._mode === 'radio') {
+      const list = this._stationList;
+      if (list) this._resetOrder(list, list.dataset.orderKey || this._orderKey());
+    }
+    if (combined || this._mode === 'music') {
+      const folder = this._musicPath[this._musicPath.length - 1];
+      if (this._musicList && folder) this._resetOrder(this._musicList, this._orderKey(folder.id));
+    }
+  }
+
+  _resetOrder(list, key) {
+    this._removeOrder(key);
+    // A pending folder browse may not have rendered this folder yet. Its
+    // response will use the default order because the preference is removed.
+    if (list.dataset.orderKey !== key) return;
+    const defaults = this._orderDefaults.get(list);
+    if (defaults) this._applyOrderRows(list, defaults);
+  }
+
+  _updateOrderHandle(row, handle) {
+    handle.hidden = !this._orderEditing;
+    if (this._orderEditing) row.setAttribute('aria-label', 'Move ' + row.title + ' (arrow keys)');
+    else row.removeAttribute('aria-label');
+  }
+
+  _addOrderHandle(row, list, id) {
+    if (!this._config.allow_reorder) return;
+    row.dataset.reorderId = id;
+    if (row.classList.contains('jukebox-station-button')) {
+      const label = document.createElement('span');
+      label.className = 'jukebox-order-link-label';
+      label.textContent = row.textContent;
+      row.replaceChildren(label);
+    }
+    const handle = document.createElement('span');
+    handle.className = 'jukebox-order-handle';
+    handle.setAttribute('aria-hidden', 'true');
+    const icon = document.createElement('ha-icon');
+    icon.setAttribute('icon', 'mdi:drag-vertical');
+    handle.appendChild(icon);
+    row.appendChild(handle);
+    this._updateOrderHandle(row, handle);
+    handle.addEventListener('pointerdown', (event) => this._startOrderDrag(event, list, row));
+    row.addEventListener('keydown', (event) => {
+      if (!this._orderEditing || this._orderDrag) return;
+      const step = ({ ArrowUp: -1, ArrowLeft: -1, ArrowDown: 1, ArrowRight: 1 })[event.key];
+      if (!step) return;
+      event.preventDefault();
+      const rows = this._orderRows(list);
+      const from = rows.indexOf(row);
+      if (this._moveOrderRow(list, rows, from, from + step)) {
+        row.focus();
+        this._writeOrder(list.dataset.orderKey, rows.map((item) => item.dataset.reorderId));
+      }
+    });
+  }
+
+  _enableOrderList(list) {
+    list.addEventListener('pointermove', (event) => {
+      const drag = this._orderDrag;
+      if (!drag || drag.list !== list || event.pointerId !== drag.pointerId) return;
+      event.preventDefault();
+      drag.x = event.clientX;
+      drag.y = event.clientY;
+      this._updateOrderDrag();
+      this._scheduleOrderScroll();
+    });
+    for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+      list.addEventListener(type, (event) => {
+        const drag = this._orderDrag;
+        if (drag?.list !== list || drag.pointerId !== event.pointerId) return;
+        this._finishOrderDrag(type === 'pointerup');
+      });
+    }
+  }
+
+  _startOrderDrag(event, list, row) {
+    if (!this._orderEditing || this._orderDrag || event.isPrimary === false ||
+        (event.button !== 0 && event.pointerType !== 'touch')) return;
+    const rows = this._orderRows(list);
+    if (rows.length < 2) return;
+    event.preventDefault();
+    event.stopPropagation();
+    try {
+      // Capture on the stable list, not the row which changes DOM position.
+      list.setPointerCapture(event.pointerId);
+    } catch (_error) {
+      return;
+    }
+    this._orderDrag = {
+      list, row, rows, currentRows: rows.slice(),
+      pointerId: event.pointerId, key: list.dataset.orderKey,
+      x: event.clientX, y: event.clientY, scroll: this._orderScrollParent(list), frame: null,
+      grid: list.classList.contains('jukebox-station-list'),
+      rtl: window.getComputedStyle(list).direction === 'rtl',
+      lastMove: null,
+    };
+    row.classList.add('jukebox-order-dragging');
+    this._scheduleOrderScroll();
+  }
+
+  _moveOrderRow(list, rows, from, to) {
+    if (from < 0 || to < 0 || from === to || !rows[from] || !rows[to]) return false;
+    const row = rows[from], target = rows[to];
+    list.insertBefore(row, from < to ? target.nextSibling : target);
+    rows.splice(from, 1);
+    rows.splice(to, 0, row);
+    return true;
+  }
+
+  _updateOrderDrag() {
+    const drag = this._orderDrag;
+    if (!drag) return;
+    if (drag.scroll) {
+      const bounds = this._orderScrollBounds(drag.scroll);
+      if (drag.y < bounds.top || drag.y > bounds.bottom) return;
+    }
+
+    // The active list is not rebuilt during editing. Reuse its current row
+    // order and avoid querying every row if the pointer is still on the drag.
+    const rows = drag.currentRows;
+    const from = rows.indexOf(drag.row);
+    if (from < 0) return;
+    const current = drag.row.getBoundingClientRect();
+    const contains = (rect) => drag.x >= rect.left && drag.x <= rect.right &&
+      drag.y >= rect.top && drag.y <= rect.bottom;
+    if (contains(current)) return;
+
+    for (let to = 0; to < rows.length; to++) {
+      if (to === from) continue;
+      const rect = rows[to].getBoundingClientRect();
+      if (!contains(rect)) continue;
+
+      // Within the same grid row, use horizontal midpoints; between grid
+      // rows (and in vertical lists), use vertical midpoints.
+      const horizontal = drag.grid &&
+        Math.min(rect.bottom, current.bottom) > Math.max(rect.top, current.top);
+      const axis = horizontal ? 'x' : 'y';
+      const midpoint = horizontal ? (rect.left + rect.right) / 2 : (rect.top + rect.bottom) / 2;
+      const direction = Math.sign(to - from);
+      const physicalDirection = horizontal && drag.rtl ? -direction : direction;
+      const position = drag[axis];
+
+      // Crossing a midpoint makes a move deliberate. A small tolerance
+      // keeps touch input responsive; reversal requires clear movement so
+      // that relayout of differently sized buttons cannot cause oscillation.
+      if ((position - midpoint) * physicalDirection < -3) return;
+      if (drag.lastMove && direction !== drag.lastMove.direction &&
+          (position - drag.lastMove[axis]) * physicalDirection < 6) return;
+
+      if (this._moveOrderRow(drag.list, rows, from, to)) {
+        drag.lastMove = { x: drag.x, y: drag.y, direction };
+      }
+      return;
+    }
+  }
+
+  _orderScrollParent(list) {
+    let node = list;
+    const seen = new Set();
+    while (node && !seen.has(node)) {
+      seen.add(node);
+      const style = window.getComputedStyle(node);
+      if (/^(auto|scroll|overlay)$/.test(style.overflowY) && node.scrollHeight > node.clientHeight + 1) return node;
+      node = node.parentElement || node.getRootNode?.()?.host;
+    }
+    const root = document.scrollingElement;
+    return root && root.scrollHeight > root.clientHeight + 1 ? root : null;
+  }
+
+  _orderScrollBounds(el) {
+    const height = window.innerHeight;
+    if (el === document.scrollingElement) return { top: 0, bottom: height };
+    const rect = el.getBoundingClientRect();
+    return { top: Math.max(0, rect.top), bottom: Math.min(height, rect.bottom) };
+  }
+
+  _orderScrollSpeed(drag) {
+    const { top, bottom } = this._orderScrollBounds(drag.scroll);
+    const edge = Math.min(36, (bottom - top) / 3);
+    if (edge <= 0) return 0;
+    if (drag.y < top + edge && drag.y >= top - edge) return -Math.ceil((top + edge - drag.y) / 4);
+    if (drag.y > bottom - edge && drag.y <= bottom + edge) return Math.ceil((drag.y - bottom + edge) / 4);
+    return 0;
+  }
+
+  _scheduleOrderScroll() {
+    const drag = this._orderDrag;
+    if (!drag?.scroll || drag.frame !== null || !this._orderScrollSpeed(drag)) return;
+    drag.frame = window.requestAnimationFrame(() => {
+      drag.frame = null;
+      if (this._orderDrag !== drag) return;
+      const speed = this._orderScrollSpeed(drag);
+      if (!speed) return;
+      const before = drag.scroll.scrollTop;
+      drag.scroll.scrollTop += speed;
+      if (drag.scroll.scrollTop === before) return;
+      this._updateOrderDrag();
+      this._scheduleOrderScroll();
+    });
+  }
+
+  _finishOrderDrag(save) {
+    const drag = this._orderDrag;
+    if (!drag) return;
+    this._orderDrag = null;
+    if (drag.frame !== null) window.cancelAnimationFrame(drag.frame);
+    drag.row.classList.remove('jukebox-order-dragging');
+    if (drag.list.hasPointerCapture(drag.pointerId)) drag.list.releasePointerCapture(drag.pointerId);
+    const rows = this._orderRows(drag.list);
+    if (save) {
+      if (rows.length !== drag.rows.length || rows.some((row, i) => row !== drag.rows[i])) {
+        this._writeOrder(drag.key, rows.map((row) => row.dataset.reorderId));
+      }
+    } else {
+      this._applyOrderRows(drag.list, drag.rows, rows);
+    }
+  }
+
   _buildMusicPanel(combined = false) {
     const panel = document.createElement('div');
     panel.className = 'jukebox-music-panel';
+
+    if (this._config.media_folder) panel.appendChild(this._buildMediaSelectionBar());
+    else panel.appendChild(this._buildMediaQueueStatus());
 
     const scroll = combined ? document.createElement('div') : null;
     if (scroll) {
@@ -532,6 +980,7 @@ class JukeboxCard extends HTMLElement {
 
       const list = document.createElement('div');
       list.className = combined ? 'jukebox-media-list-section' : 'jukebox-music-list';
+      if (this._config.allow_reorder) this._enableOrderList(list);
       (scroll || panel).append(status, list);
       this._musicStatus = status;
       this._musicList = list;
@@ -540,22 +989,447 @@ class JukeboxCard extends HTMLElement {
     return panel;
   }
 
+  _supportsMediaQueue() {
+    // Home Assistant MediaPlayerEntityFeature.MEDIA_ENQUEUE.
+    return Boolean(Number(this._hass?.states?.[this._selectedSpeaker]?.attributes?.supported_features) & 2097152);
+  }
+
+  _supportsMediaRepeat(entityId = this._selectedSpeaker, hass = this._hass) {
+    // Home Assistant MediaPlayerEntityFeature.REPEAT_SET.
+    return Boolean(Number(hass?.states?.[entityId]?.attributes?.supported_features) & 262144);
+  }
+
+  async _setPlayerRepeat(entityId, hass, repeat, fresh = false) {
+    // Serialize repeat changes per speaker. Coalesce concurrent off
+    // requests unless a new queue needs a fresh setting.
+    const previous = this._repeatRequests.get(entityId);
+    if (!fresh && repeat === 'off' && previous?.repeat === repeat) return previous.promise;
+    const send = async () => hass.callService('media_player', 'repeat_set', { entity_id: entityId, repeat });
+    const promise = previous ? previous.promise.catch(() => {}).then(send) : send();
+    const request = { repeat, promise };
+    this._repeatRequests.set(entityId, request);
+    try {
+      await promise;
+    } finally {
+      if (this._repeatRequests.get(entityId) === request) this._repeatRequests.delete(entityId);
+    }
+  }
+
+  _repeatState(entityId, hass) {
+    // Read the latest state rather than the HA snapshot from the play click.
+    const state = this._hass?.states?.[entityId] || hass?.states?.[entityId];
+    const attrs = state?.attributes || {};
+    const active = Object.prototype.hasOwnProperty.call(attrs, 'active_queue')
+      ? Boolean(attrs.active_queue) : ['playing', 'paused', 'buffering'].includes(state?.state);
+    const mode = ['off', 'one', 'all'].includes(attrs.repeat) ? attrs.repeat : null;
+    return { active, mode };
+  }
+
+  async _preparePlayerRepeat(entityId, hass) {
+    // No active queue means some integrations silently ignore repeat_set.
+    // Skip redundant resets if repeat is already off and no request is pending.
+    const { active, mode } = this._repeatState(entityId, hass);
+    if (!this._repeatRequests.has(entityId) && (!active || mode === 'off')) return;
+    try {
+      await this._setPlayerRepeat(entityId, hass, 'off');
+    } catch (error) {
+      // A failed preliminary reset must never prevent music from playing.
+      console.warn('Jukebox: preliminary repeat reset failed', error);
+    }
+  }
+
+  async _applyPlaybackRepeat(entityId, hass, repeat, current) {
+    // A successful repeat_set can be a no-op while the queue is inactive.
+    // Apply to the new queue, then allow HA state updates to catch up.
+    // At most two requests, with bounded verification and cancellation.
+    for (let attempt = 0; attempt < 2 && current(); attempt++) {
+      const activeAtSend = this._repeatState(entityId, hass).active;
+      let sent = false;
+      try {
+        await this._setPlayerRepeat(entityId, hass, repeat, true);
+        sent = true;
+      } catch (error) {
+        console.warn('Jukebox: repeat setting failed', error);
+      }
+      for (let check = 0; check <= 5 && current(); check++) {
+        const { active, mode } = this._repeatState(entityId, hass);
+        if (active && mode === repeat) return true;
+        // Some repeat-capable integrations do not publish their repeat
+        // attribute. Accept a successful request to an already active queue.
+        if (sent && activeAtSend && active && mode === null) return true;
+        if (check < 5) await new Promise((resolve) => setTimeout(resolve, 250));
+      }
+    }
+    return false;
+  }
+
+  _repeatWarning(repeat) {
+    return repeat === 'all' ? 'Unable to confirm repeat playback.'
+      : 'Unable to confirm repeat is off. Playback may repeat.';
+  }
+
+  _buildMediaQueueStatus() {
+    const status = document.createElement('div');
+    status.className = 'jukebox-music-status jukebox-media-queue-status';
+    status.setAttribute('role', 'status');
+    status.hidden = true;
+    this._mediaQueueStatus = status;
+    return status;
+  }
+
+  _buildMediaSelectionBar() {
+    const section = document.createElement('div');
+    const bar = document.createElement('div');
+    bar.className = 'jukebox-media-selection-bar';
+    bar.hidden = true;
+    const selectAll = document.createElement('button');
+    selectAll.type = 'button';
+    selectAll.className = 'jukebox-media-select-all';
+    selectAll.title = 'Select all';
+    selectAll.setAttribute('aria-label', 'Select all');
+    selectAll.setAttribute('role', 'checkbox');
+    selectAll.setAttribute('aria-checked', 'false');
+    const checkbox = document.createElement('ha-icon');
+    checkbox.setAttribute('icon', 'mdi:checkbox-blank-outline');
+    selectAll.appendChild(checkbox);
+    selectAll.addEventListener('click', () => this._toggleAllMedia());
+
+    const play = document.createElement('button');
+    play.type = 'button';
+    play.className = 'jukebox-media-play-selected';
+    const icon = document.createElement('ha-icon');
+    icon.setAttribute('icon', 'mdi:play');
+    play.title = 'Play selected';
+    play.setAttribute('aria-label', 'Play selected');
+    play.appendChild(icon);
+    play.addEventListener('click', () => this._playSelectedMedia());
+
+    const repeat = document.createElement('button');
+    repeat.type = 'button';
+    repeat.className = 'jukebox-media-repeat';
+    repeat.title = 'Repeat selected tracks';
+    repeat.setAttribute('aria-label', repeat.title);
+    repeat.setAttribute('aria-pressed', 'false');
+    repeat.hidden = true;
+    const repeatIcon = document.createElement('ha-icon');
+    repeatIcon.setAttribute('icon', 'mdi:repeat');
+    repeat.appendChild(repeatIcon);
+    repeat.addEventListener('click', () => {
+      if (!this._mediaSelecting || !this._supportsMediaRepeat() || this._mediaQueueJob) return;
+      this._mediaRepeat = !this._mediaRepeat;
+      this._syncMediaSelection();
+    });
+
+    bar.append(selectAll, play, repeat);
+    section.append(bar, this._buildMediaQueueStatus());
+
+    this._mediaSelectBar = bar;
+    this._mediaSelectAllButton = selectAll;
+    this._mediaPlaySelectedButton = play;
+    this._mediaRepeatButton = repeat;
+    return section;
+  }
+
+  _setMediaSelecting(selecting) {
+    if (selecting && (!this._config?.media_folder || !this._supportsMediaQueue() ||
+        this._mediaQueueJob)) return;
+    if (selecting) {
+      this._setOrderEditing(false, false);
+      this._mediaQueueErrors.delete(this._selectedSpeaker);
+    }
+    this._mediaSelecting = selecting;
+    this._mediaRepeat = false;
+    if (this._selectedMedia.size) this._selectedMedia = new Set();
+    this._syncMediaSelection();
+  }
+
+  _toggleMediaTrack(url) {
+    if (!this._mediaSelecting || this._mediaQueueJob ||
+        (this._musicLoading && this._musicSignature === null) ||
+        !this._mediaSelectionView?.urls.has(url)) return;
+    const selected = new Set(this._selectedMedia);
+    if (selected.has(url)) selected.delete(url);
+    else selected.add(url);
+    this._selectedMedia = selected;
+    this._mediaQueueErrors.delete(this._selectedSpeaker);
+    this._syncMediaSelection();
+  }
+
+  _toggleAllMedia() {
+    if (!this._mediaSelecting || this._mediaQueueJob ||
+        (this._musicLoading && this._musicSignature === null)) return;
+    const urls = this._mediaSelectionView?.urls;
+    if (!urls?.size) return;
+    this._selectedMedia = new Set(this._selectedMedia.size === urls.size ? [] : urls);
+    this._mediaQueueErrors.delete(this._selectedSpeaker);
+    this._syncMediaSelection();
+  }
+
+  _setChangedAttribute(element, name, value) {
+    if (value === null) {
+      if (element.getAttribute(name) !== null) element.removeAttribute(name);
+    } else if (element.getAttribute(name) !== value) {
+      element.setAttribute(name, value);
+    }
+  }
+
+  _syncMediaSelection() {
+    if (!this._config) return;
+    const available = this._supportsMediaQueue();
+    const repeatAvailable = available && this._supportsMediaRepeat();
+    const visible = this._config.source_layout === 'list' || this._mode === 'music';
+    const job = this._mediaQueueJob;
+    if ((!available || !visible) && this._mediaSelecting) {
+      this._mediaSelecting = false;
+      this._selectedMedia = new Set();
+    }
+    const selecting = this._mediaSelecting;
+    if (!selecting || !repeatAvailable) this._mediaRepeat = false;
+    const busy = Boolean(job);
+    const blocked = Boolean(job && job.entityId === this._selectedSpeaker);
+    const disabled = busy || (this._musicLoading && this._musicSignature === null);
+    const previous = this._mediaSelectionView;
+    const music = this._musicButtons;
+    const stations = this._stationButtons || [];
+    const rowsChanged = !previous || previous.music !== music || previous.musicCount !== music.length;
+    const urls = rowsChanged ? new Set(music.map((button) => button.dataset.stationUrl)) : previous.urls;
+
+    // Only reconcile against the folder when actual media rows change.
+    if (rowsChanged && this._selectedMedia.size) {
+      this._selectedMedia = new Set([...this._selectedMedia].filter((url) => urls.has(url)));
+    }
+
+    // Ordinary HA state updates and queue progress do not change checkbox
+    // state. Skip the selection DOM pass when its inputs are unchanged.
+    if (previous && !rowsChanged && previous.stations === stations &&
+        previous.selected === this._selectedMedia && previous.selecting === selecting &&
+        previous.available === available && previous.visible === visible &&
+        previous.repeatAvailable === repeatAvailable && previous.repeat === this._mediaRepeat &&
+        previous.busy === busy && previous.blocked === blocked && previous.disabled === disabled) {
+      this._syncMediaQueueStatus();
+      return;
+    }
+    this._mediaSelectionView = {
+      music, musicCount: music.length, stations, urls, selected: this._selectedMedia,
+      selecting, available, visible, busy, blocked, disabled,
+      repeatAvailable, repeat: this._mediaRepeat,
+    };
+
+    for (const button of stations) {
+      if (button.disabled !== blocked) button.disabled = blocked;
+    }
+    if (this._orderButton && this._orderButton.disabled !== busy) this._orderButton.disabled = busy;
+    if (!this._mediaSelectButton || !this._mediaSelectBar) {
+      this._syncMediaQueueStatus();
+      return;
+    }
+
+    const attr = (element, name, value) => this._setChangedAttribute(element, name, value);
+    const toggle = this._mediaSelectButton;
+    if (toggle.hidden !== (!visible || !available)) toggle.hidden = !visible || !available;
+    if (toggle.disabled !== busy) toggle.disabled = busy;
+    attr(toggle, 'aria-pressed', String(selecting));
+    const label = selecting ? 'Done selecting media' : 'Select media';
+    if (toggle.title !== label) toggle.title = label;
+    attr(toggle, 'aria-label', label);
+    attr(toggle.firstElementChild, 'icon', selecting ? 'mdi:close' : 'mdi:checkbox-marked-outline');
+
+    const count = this._selectedMedia.size;
+    const all = urls.size > 0 && count === urls.size;
+    const selectAll = this._mediaSelectAllButton;
+    if (selectAll.disabled !== (disabled || !urls.size)) selectAll.disabled = disabled || !urls.size;
+    const allLabel = all ? 'Deselect all' : 'Select all';
+    if (selectAll.title !== allLabel) selectAll.title = allLabel;
+    attr(selectAll, 'aria-label', allLabel);
+    attr(selectAll, 'aria-checked', all ? 'true' : count ? 'mixed' : 'false');
+    attr(selectAll.firstElementChild, 'icon', all ? 'mdi:checkbox-marked' :
+      count ? 'mdi:minus-box' : 'mdi:checkbox-blank-outline');
+    if (this._mediaPlaySelectedButton.disabled !== (disabled || !count)) {
+      this._mediaPlaySelectedButton.disabled = disabled || !count;
+    }
+
+    const repeatButton = this._mediaRepeatButton;
+    if (repeatButton.hidden !== !repeatAvailable) repeatButton.hidden = !repeatAvailable;
+    if (repeatButton.disabled !== disabled) repeatButton.disabled = disabled;
+    attr(repeatButton, 'aria-pressed', String(this._mediaRepeat));
+
+    for (const button of music) {
+      const checked = selecting && this._selectedMedia.has(button.dataset.stationUrl);
+      attr(button.firstElementChild, 'icon', selecting
+        ? (checked ? 'mdi:checkbox-marked' : 'mdi:checkbox-blank-outline') : 'mdi:music-note');
+      // The original trailing play icon is hidden only while selecting.
+      if (button.children[2].hidden !== selecting) button.children[2].hidden = selecting;
+      button.classList.toggle('jukebox-track-checked', checked);
+      const rowDisabled = selecting ? disabled : blocked;
+      if (button.disabled !== rowDisabled) button.disabled = rowDisabled;
+      if (selecting) {
+        attr(button, 'role', 'checkbox');
+        attr(button, 'aria-checked', String(checked));
+        attr(button, 'aria-pressed', null);
+      } else if (button.getAttribute('role') === 'checkbox') {
+        attr(button, 'role', null);
+        attr(button, 'aria-checked', null);
+        attr(button, 'aria-pressed', String(button.classList.contains('active')));
+      }
+    }
+
+    if (this._mediaSelectBar.hidden !== !selecting) {
+      this._mediaSelectBar.hidden = !selecting;
+      this._scheduleListHeight();
+    }
+    this._syncMediaQueueStatus();
+  }
+
+  _syncMediaQueueStatus() {
+    const status = this._mediaQueueStatus;
+    if (!status) return;
+    const job = this._mediaQueueJob;
+    const currentJob = job && job.config === this._config && job.entityId === this._selectedSpeaker;
+    const message = currentJob
+      ? (job.stopRequested ? 'Stopping queue submission…' : 'Queuing ' + job.completed + ' of ' + job.total + '…')
+      : this._mediaQueueErrors.get(this._selectedSpeaker) || '';
+    // Reuse the same status node on Links when needed. It occupies no
+    // space while idle, and an error remains visible across tab changes.
+    const onLinks = this._config.source_layout === 'tabs' && this._mode === 'radio' && Boolean(message);
+    const parent = onLinks ? this._radioPanel?.parentElement
+      : (this._mediaSelectBar?.parentElement || this._musicPanel);
+    if (parent && status.parentElement !== parent) {
+      if (onLinks) parent.insertBefore(status, this._radioPanel);
+      else parent.appendChild(status);
+    }
+    if (status.textContent !== message) status.textContent = message;
+    if (status.hidden !== !message) {
+      status.hidden = !message;
+      this._scheduleListHeight();
+    }
+  }
+
+  async _playSelectedMedia() {
+    if (!this._mediaSelecting || !this._supportsMediaQueue() ||
+        (this._musicLoading && this._musicSignature === null) ||
+        this._mediaQueueJob || !this._selectedSpeaker || !this._musicList) return;
+    // Snapshot visible order, speaker and HA connection. Folder navigation
+    // or another speaker tab must never retarget an in-progress queue.
+    const remaining = new Set(this._selectedMedia);
+    const tracks = Array.from(this._musicList.children)
+      .filter((button) => remaining.delete(button.dataset.stationUrl))
+      .map((button) => ({ url: button.dataset.stationUrl, type: button.dataset.mediaContentType || 'audio/mpeg' }));
+    if (!tracks.length) return;
+    const entityId = this._selectedSpeaker;
+    const hass = this._hass;
+    const repeatSupported = this._supportsMediaRepeat(entityId, hass);
+    const repeat = repeatSupported && this._mediaRepeat;
+    const job = {
+      entityId, hass, config: this._config, total: tracks.length, completed: 0,
+      repeatSupported,
+      cancelled: false, inFlight: false, stopRequested: false, stopAfterPending: false, stopPromise: null,
+    };
+    const intent = {};
+    this._mediaQueueJob = job;
+    this._playbackIntents.set(entityId, intent);
+    this._mediaQueueErrors.delete(entityId);
+    this._syncMediaSelection();
+
+    let failure = '';
+    try {
+      // Clear old repeat when applicable, without blocking queue submission
+      // if the preliminary command fails.
+      if (repeatSupported && !job.cancelled) {
+        job.inFlight = true;
+        try {
+          await this._preparePlayerRepeat(entityId, hass);
+        } finally {
+          job.inFlight = false;
+        }
+      }
+      for (const track of tracks) {
+        if (job.cancelled) break;
+        job.inFlight = true;
+        try {
+          if (!job.completed) {
+            // Only the first track becomes the optimistic playback selection.
+            await this._requestPlayback(track.url, track.type, entityId, hass, 'replace');
+          } else {
+            await this._sendPlayMedia(track.url, track.type, entityId, hass, 'add');
+          }
+        } finally {
+          job.inFlight = false;
+        }
+        job.completed++;
+        this._syncMediaQueueStatus();
+      }
+    } catch (error) {
+      failure = 'Unable to queue all selected tracks (' + job.completed + ' of ' + job.total + ' submitted).';
+      console.warn('Jukebox: media queue submission failed', error);
+    } finally {
+      // Always set the mode on the new queue. Never loop an incomplete
+      // selection after a partial submission failure.
+      if (repeatSupported && !job.cancelled && job.completed) {
+        const mode = repeat && job.completed === job.total ? 'all' : 'off';
+        job.inFlight = true;
+        try {
+          const applied = await this._applyPlaybackRepeat(entityId, hass, mode,
+            () => !job.cancelled && this._playbackIntents.get(entityId) === intent);
+          if (!applied && !job.cancelled) {
+            const warning = this._repeatWarning(mode);
+            failure = failure ? failure + ' ' + warning : warning;
+          }
+        } finally {
+          job.inFlight = false;
+        }
+      }
+      let stopResult = null;
+      if (job.stopRequested) {
+        // The first stop was sent immediately. If a play request was still
+        // outstanding then, stop once more after it settles, so a late
+        // response cannot restart playback. Do not wait for the first stop
+        // before sending the follow-up; keep the same-speaker lock until
+        // both requests finish.
+        if (job.stopAfterPending) {
+          const [, result] = await Promise.all([job.stopPromise,
+            this._tryQueueStop(entityId, hass, job.repeatSupported, true)]);
+          stopResult = result;
+        } else {
+          stopResult = await job.stopPromise;
+        }
+      }
+      this._mediaQueueJob = null;
+      if (job.config === this._config) {
+        const stopError = stopResult && this._stopError(stopResult);
+        if (stopError) {
+          this._mediaQueueErrors.set(entityId, stopError);
+        } else if (failure && !job.stopRequested) {
+          this._mediaQueueErrors.set(entityId, failure);
+        } else if (this._selectedSpeaker === entityId) {
+          this._setMediaSelecting(false);
+        }
+      }
+      this._update();
+    }
+  }
+
   _setMusicStatus(message) {
     this._musicStatus.textContent = message;
     this._musicStatus.hidden = !message;
   }
 
   _prepareMusicList() {
+    // This element is reused for every folder; never reset a previous folder
+    // when the next folder is still loading.
+    if (this._config.allow_reorder) {
+      this._orderDefaults.delete(this._musicList);
+      delete this._musicList.dataset.orderKey;
+    }
     this._musicList.replaceChildren();
     this._musicButtons = [];
-    // No dedicated toolbar: show a parent navigation row only in a subfolder.
+    // Show a parent navigation row only in a subfolder.
     if (this._musicPath.length > 1) {
       const back = this._buildMusicRow('Parent folder', 'mdi:arrow-left');
       back.classList.add('jukebox-music-parent');
       back.title = 'Current folder: ' + this._musicPath.slice(1).map((part) => part.title).join(' / ');
       back.setAttribute('aria-label', 'Parent folder');
       back.addEventListener('click', () => {
-        if (this._musicPath.length > 1) {
+        if (!this._orderEditing && this._musicPath.length > 1) {
           this._musicPath.pop();
           this._loadMusic();
         }
@@ -567,13 +1441,16 @@ class JukeboxCard extends HTMLElement {
   async _loadMusic(background = false) {
     const folder = this._musicPath[this._musicPath.length - 1];
     if (!folder || !this._hass || !this._musicList) return;
-    if (background && this._musicLoading) return;
+    if (background && (this._musicLoading || this._orderEditing)) return;
     const request = ++this._musicRequest;
     this._musicLoading = true;
     if (!background) {
+      this._selectedMedia = new Set();
+      this._mediaRepeat = false;
       this._musicSignature = null;
       this._prepareMusicList();
       this._setMusicStatus('Loading music…');
+      this._syncMediaSelection();
     }
 
     try {
@@ -582,7 +1459,7 @@ class JukeboxCard extends HTMLElement {
         type: 'media_source/browse_media',
         media_content_id: folder.id,
       });
-      if (request !== this._musicRequest) return;
+      if (request !== this._musicRequest || (background && this._orderEditing)) return;
       const children = Array.isArray(result?.children) ? result.children : [];
       const directories = [];
       const tracks = [];
@@ -621,9 +1498,11 @@ class JukeboxCard extends HTMLElement {
       for (const item of directories) {
         const button = this._buildMusicRow(item.title || 'Folder', 'mdi:folder', 'mdi:chevron-right');
         button.addEventListener('click', () => {
+          if (this._orderEditing) return;
           this._musicPath.push({ id: item.media_content_id, title: item.title || 'Folder' });
           this._loadMusic();
         });
+        this._addOrderHandle(button, this._musicList, 'folder:' + item.media_content_id);
         this._musicList.appendChild(button);
       }
 
@@ -640,23 +1519,31 @@ class JukeboxCard extends HTMLElement {
         const button = this._buildMusicRow(link.name, 'mdi:music-note', 'mdi:play');
         button.dataset.stationUrl = link.url;
         button.dataset.mediaContentType = link.media_content_type;
-        button.addEventListener('click', () => this._playStation(button));
+        button.addEventListener('click', () => {
+          if (this._mediaSelecting) this._toggleMediaTrack(button.dataset.stationUrl);
+          else this._playStation(button);
+        });
         this._musicButtons.push(button);
+        this._addOrderHandle(button, this._musicList, 'track:' + link.url);
         this._musicList.appendChild(button);
       }
 
+      if (this._config.allow_reorder) this._restoreOrder(this._musicList, this._orderKey(folder.id));
       this._musicSignature = signature;
       this._setMusicStatus(emptyMessage);
       if (background && scroll && Number.isFinite(scrollTop)) scroll.scrollTop = scrollTop;
       this._update();
     } catch (error) {
-      if (request !== this._musicRequest) return;
+      if (request !== this._musicRequest || (background && this._orderEditing)) return;
       this._setMusicStatus(background && this._musicSignature !== null
         ? 'Unable to refresh media. Showing the last available list.'
         : 'Unable to load music. Check the folder path and Media Source configuration.');
       console.warn('Jukebox: media browse failed', error);
     } finally {
-      if (request === this._musicRequest) this._musicLoading = false;
+      if (request === this._musicRequest) {
+        this._musicLoading = false;
+        this._syncMediaSelection();
+      }
     }
   }
 
@@ -682,6 +1569,7 @@ class JukeboxCard extends HTMLElement {
   _buildStationList(asRows = false) {
     const list = document.createElement('div');
     list.className = asRows ? 'jukebox-link-list-section' : 'jukebox-station-list';
+    this._stationList = list;
 
     const columns = Number(this._config.columns);
     if (!asRows && Number.isInteger(columns) && columns > 0) {
@@ -690,6 +1578,8 @@ class JukeboxCard extends HTMLElement {
     }
 
     this._stationButtons = [];
+    const occurrences = new Map();
+    if (this._config.allow_reorder) this._enableOrderList(list);
 
     this._config.links.forEach((link) => {
       if (!link || !link.url) return;
@@ -713,9 +1603,16 @@ class JukeboxCard extends HTMLElement {
 
       button.addEventListener('click', () => this._playStation(button));
       this._stationButtons.push(button);
+      if (this._config.allow_reorder) {
+        const url = String(link.url);
+        const occurrence = occurrences.get(url) || 0;
+        occurrences.set(url, occurrence + 1);
+        this._addOrderHandle(button, list, JSON.stringify([url, occurrence]));
+      }
       list.appendChild(button);
     });
 
+    if (this._config.allow_reorder) this._restoreOrder(list, this._orderKey());
     return list;
   }
 
@@ -732,11 +1629,68 @@ class JukeboxCard extends HTMLElement {
 
   _stop() {
     if (!this._selectedSpeaker) return;
-    const selection = this._stationSelections.get(this._selectedSpeaker);
+    const entityId = this._selectedSpeaker;
+    const hass = this._hass;
+    this._mediaRepeat = false;
+    const job = this._mediaQueueJob;
+    if (job?.entityId === this._selectedSpeaker) {
+      if (!job.stopRequested) {
+        job.cancelled = true;
+        job.stopRequested = true;
+        job.stopAfterPending = job.inFlight;
+        job.stopPromise = this._tryQueueStop(job.entityId, job.hass, job.repeatSupported);
+        this._update();
+      }
+      return;
+    }
+    const previous = this._playbackIntents.get(entityId);
+    const playing = previous?.playing ? previous : previous?.playingRequest;
+    const intent = {};
+    this._playbackIntents.set(entityId, intent);
+    this._mediaQueueErrors.delete(entityId);
+    this._update();
+    const stop = this._tryQueueStop(entityId, hass);
+    if (playing?.playing) {
+      // If an ordinary play call is already in flight, stop again after it
+      // settles, unless a newer playback intent supersedes this stop.
+      intent.playingRequest = playing;
+      intent.stopPromise = stop;
+      playing.stopIntent = intent;
+    } else {
+      stop.then((result) => this._reportStop(entityId, intent, result));
+    }
+  }
+
+  async _tryQueueStop(entityId, hass, repeatSupported = this._supportsMediaRepeat(entityId, hass), fresh = false) {
+    // Dispatch repeat reset before the queue may become inactive, but
+    // never wait for the command before sending Stop.
+    const resetRequest = repeatSupported ? this._setPlayerRepeat(entityId, hass, 'off', fresh) : Promise.resolve();
+    const [stop, reset] = await Promise.allSettled([
+      this._requestStop(entityId, hass), resetRequest,
+    ]);
+    if (stop.status === 'rejected') console.warn('Jukebox: stop playback failed', stop.reason);
+    if (reset.status === 'rejected') console.warn('Jukebox: repeat reset failed', reset.reason);
+    return { stopped: stop.status === 'fulfilled', repeatCleared: reset.status === 'fulfilled' };
+  }
+
+  _reportStop(entityId, intent, result) {
+    if (this._playbackIntents.get(entityId) !== intent) return;
+    const error = this._stopError(result);
+    if (error) this._mediaQueueErrors.set(entityId, error);
+    else this._mediaQueueErrors.delete(entityId);
+    this._syncMediaQueueStatus();
+  }
+
+  _stopError({ stopped, repeatCleared }) {
+    if (!stopped) return repeatCleared ? 'Unable to confirm playback stopped.'
+      : 'Unable to confirm playback stopped or repeat cleared.';
+    return repeatCleared ? '' : 'Playback stopped, but unable to turn off repeat.';
+  }
+
+  async _requestStop(entityId, hass) {
+    const selection = this._stationSelections.get(entityId);
     if (selection) selection.pendingUntil = 0;
-    this._hass.callService('media_player', 'media_stop', {
-      entity_id: this._selectedSpeaker,
-    });
+    return hass.callService('media_player', 'media_stop', { entity_id: entityId });
   }
 
   _setVolume(value) {
@@ -747,22 +1701,82 @@ class JukeboxCard extends HTMLElement {
     });
   }
 
-  _playStation(button) {
+  async _playStation(button) {
+    if (this._orderEditing) return;
     const entityId = this._selectedSpeaker;
-    if (!entityId) return;
+    if (!entityId || this._mediaQueueJob?.entityId === entityId) return;
+    const hass = this._hass;
+    const { stationUrl, mediaContentType } = button.dataset;
+    const repeatSupported = this._supportsMediaRepeat(entityId, hass);
+    const request = { pending: repeatSupported };
+    this._playbackIntents.set(entityId, request);
+    const current = () => this._playbackIntents.get(entityId) === request;
+    this._mediaQueueErrors.delete(entityId);
+    try {
+      if (repeatSupported) {
+        this._update();
+        await this._preparePlayerRepeat(entityId, hass);
+      }
+      // Stop, a newer play request or a selection queue may supersede this.
+      if (!current()) return;
+      // Existing players without repeat support retain the original play
+      // path. For repeat-capable players, keep Stop usable during startup.
+      request.playing = repeatSupported;
+      try {
+        await this._requestPlayback(stationUrl, mediaContentType, entityId, hass);
+      } finally {
+        request.playing = false;
+      }
+      if (repeatSupported && current()) {
+        const applied = await this._applyPlaybackRepeat(entityId, hass, 'off', current);
+        if (!applied && current()) this._mediaQueueErrors.set(entityId, this._repeatWarning('off'));
+      }
+    } catch (error) {
+      console.warn('Jukebox: play_media failed', error);
+    } finally {
+      const stopIntent = request.stopIntent;
+      if (stopIntent && this._playbackIntents.get(entityId) === stopIntent) {
+        const [, result] = await Promise.all([stopIntent.stopPromise,
+          this._tryQueueStop(entityId, hass, repeatSupported, true)]);
+        delete stopIntent.playingRequest;
+        delete stopIntent.stopPromise;
+        this._reportStop(entityId, stopIntent, result);
+      }
+      if (current() && request.pending) {
+        request.pending = false;
+        this._update();
+      }
+    }
+  }
 
+  _sendPlayMedia(url, type, entityId, hass, enqueue) {
+    return hass.callService('media_player', 'play_media', {
+      entity_id: entityId,
+      media_content_id: url,
+      media_content_type: type || 'audio/mp4',
+      ...(enqueue ? { enqueue } : {}),
+    });
+  }
+
+  async _requestPlayback(url, type, entityId, hass, enqueue) {
     // HA may report the previous station (or no media_content_id) while
     // play_media is starting. Remember the requested station per speaker.
     const previousSelection = this._stationSelections.get(entityId);
-    const selection = {
-      url: button.dataset.stationUrl,
-      pendingUntil: Date.now() + 15000,
-    };
+    const selection = { url, pendingUntil: Date.now() + 15000 };
     this._stationSelections.set(entityId, selection);
     this._update();
 
-    // Do not leave a failed or unconfirmed play request highlighted forever.
-    const onFailure = (error) => {
+    setTimeout(() => {
+      if (this._stationSelections.get(entityId) === selection &&
+          selection.pendingUntil) {
+        this._update();
+      }
+    }, 15000);
+
+    try {
+      await this._sendPlayMedia(url, type, entityId, hass, enqueue);
+    } catch (error) {
+      // Do not leave a failed or unconfirmed play request highlighted forever.
       if (this._stationSelections.get(entityId) === selection) {
         if (previousSelection && this._linkIndex.has(previousSelection.url)) {
           this._stationSelections.set(entityId, previousSelection);
@@ -771,25 +1785,8 @@ class JukeboxCard extends HTMLElement {
         }
         this._update();
       }
-      console.warn('Jukebox: play_media failed', error);
-    };
-
-    try {
-      Promise.resolve(this._hass.callService('media_player', 'play_media', {
-        entity_id: entityId,
-        media_content_id: selection.url,
-        media_content_type: button.dataset.mediaContentType || 'audio/mp4',
-      })).catch(onFailure);
-    } catch (error) {
-      onFailure(error);
+      throw error;
     }
-
-    setTimeout(() => {
-      if (this._stationSelections.get(entityId) === selection &&
-          selection.pendingUntil) {
-        this._update();
-      }
-    }, 15000);
   }
 
   _stationIdentity(value) {
@@ -828,6 +1825,60 @@ class JukeboxCard extends HTMLElement {
     }
   }
 
+  _resolvedLocalMediaIdentity(value) {
+    let source = String(value || '').trim();
+    // Music Assistant may expose the original HTTP URL inside a builtin
+    // track URI. Decode only an outer encoding, never an already raw URL.
+    if (source.startsWith('builtin://track/')) {
+      source = source.slice('builtin://track/'.length);
+      if (!/^https?:\/\//i.test(source)) {
+        try {
+          source = decodeURIComponent(source);
+        } catch (_error) {
+          return '';
+        }
+      }
+    }
+
+    let path;
+    if (source.startsWith('/media/')) {
+      path = source.split(/[?#]/)[0];
+    } else if (/^https?:\/\//i.test(source)) {
+      try {
+        const url = new URL(source);
+        if (!url.pathname.startsWith('/media/')) return '';
+        // Match only paths served by this Home Assistant instance, not an
+        // unrelated station that happens to contain the same /media path.
+        const bases = [
+          window.location?.origin,
+          this._hass?.config?.internal_url,
+          this._hass?.config?.external_url,
+          this._hass?.auth?.data?.hassUrl,
+        ];
+        if (typeof this._hass?.hassUrl === 'function') bases.push(this._hass.hassUrl(''));
+        const knownOrigin = bases.some((base) => {
+          if (!base) return false;
+          try {
+            return new URL(base).origin === url.origin;
+          } catch (_error) {
+            return false;
+          }
+        });
+        if (!knownOrigin) return '';
+        path = url.pathname;
+      } catch (_error) {
+        return '';
+      }
+    } else {
+      return '';
+    }
+
+    // /media/<directory key>/<path> maps to the HA media-source ID.
+    const identifier = path.slice('/media/'.length);
+    if (!identifier.includes('/')) return '';
+    return this._localMediaIdentity('media-source://media_source/' + identifier);
+  }
+
   _cacheMusicFolder(folderId, directories, links) {
     const nextDirectories = new Set(directories.map((item) => item.media_content_id));
     const previous = this._musicFolders.get(folderId);
@@ -838,8 +1889,10 @@ class JukeboxCard extends HTMLElement {
     // previously browsed folders that still exist.
     while (removed.length) {
       const id = removed.pop();
+      if (id === folderId) continue;
+      if (this._config.allow_reorder) this._removeOrder(this._orderKey(id));
       const cached = this._musicFolders.get(id);
-      if (!cached || id === folderId) continue;
+      if (!cached) continue;
       this._musicFolders.delete(id);
       for (const child of cached.directories) removed.push(child);
     }
@@ -890,7 +1943,7 @@ class JukeboxCard extends HTMLElement {
 
     // A local media source ID specifies a particular file. Never substitute
     // another folder's file (or a link) with the same name if it is unknown.
-    const localIdentity = this._localMediaIdentity(id);
+    const localIdentity = this._localMediaIdentity(id) || this._resolvedLocalMediaIdentity(id);
     if (localIdentity) return uniqueLink(this._linkIdentities.get(localIdentity));
 
     const exactTitle = this._linkIndex.get(title);
@@ -944,10 +1997,15 @@ class JukeboxCard extends HTMLElement {
     if (matched) {
       this._stationSelections.set(entityId, { url: matched.url, pendingUntil: 0 });
     } else if (active && selection) {
-      // Certain integrations omit or rewrite the stream URL or title.
-      // Keep this speaker's last known station until playback stops or
-      // the player reports another recognizable station.
-      selection.pendingUntil = 0;
+      // Links (including radio streams) may omit or rewrite their metadata;
+      // keep their previous selection as before. For local music with
+      // unrecognized but reported metadata, do not keep a stale track/title
+      // forever. If metadata is temporarily absent, keep the selection.
+      if (this._localMediaIdentity(selection.url) && (attrs.media_content_id || attrs.media_title)) {
+        this._stationSelections.delete(entityId);
+      } else {
+        selection.pendingUntil = 0;
+      }
     } else if (!active) {
       // Idle/off/stopped players must not retain an old playback highlight.
       this._stationSelections.delete(entityId);
@@ -967,6 +2025,7 @@ class JukeboxCard extends HTMLElement {
     if (!state) {
       const fallback = this._entityConfigs.find((entry) => this._hass.states[entry.entity]);
       if (!fallback) return;
+      this._setMediaSelecting(false);
       this._selectedSpeaker = fallback.entity;
       state = this._hass.states[fallback.entity];
     }
@@ -983,7 +2042,9 @@ class JukeboxCard extends HTMLElement {
     const muted = Boolean(attrs.is_volume_muted);
 
     const isActiveMedia = state.state === 'playing' || state.state === 'paused';
-    const showControls = isActiveMedia && (hasVolume || hasMute);
+    const queueJob = this._mediaQueueJob?.entityId === this._selectedSpeaker ? this._mediaQueueJob : null;
+    const pendingPlay = Boolean(this._playbackIntents.get(this._selectedSpeaker)?.pending);
+    const showControls = (isActiveMedia && (hasVolume || hasMute)) || Boolean(queueJob) || pendingPlay;
 
     if (this._volumeControls) {
       this._volumeControls.hidden = !showControls;
@@ -1010,8 +2071,8 @@ class JukeboxCard extends HTMLElement {
     }
 
     if (this._stopButton) {
-      this._stopButton.hidden = !hasVolume;
-      this._stopButton.disabled = !isActiveMedia;
+      this._stopButton.hidden = !hasVolume && !queueJob && !pendingPlay;
+      this._stopButton.disabled = queueJob ? queueJob.stopRequested : !isActiveMedia && !pendingPlay;
     }
 
     const selectedUrl = this._stationSelections.get(this._selectedSpeaker)?.url;
@@ -1026,11 +2087,16 @@ class JukeboxCard extends HTMLElement {
       this._mediaTitle.hidden = !isActiveMedia || !mediaTitle;
     }
 
-    [...(this._stationButtons || []), ...this._musicButtons].forEach((button) => {
-      const active = Boolean(selectedUrl) && button.dataset.stationUrl === selectedUrl;
-      button.classList.toggle('active', active);
-      button.setAttribute('aria-pressed', active ? 'true' : 'false');
-    });
+    this._syncMediaSelection();
+    for (const buttons of [this._stationButtons || [], this._musicButtons]) {
+      for (const button of buttons) {
+        const active = Boolean(selectedUrl) && button.dataset.stationUrl === selectedUrl;
+        button.classList.toggle('active', active);
+        if (button.getAttribute('role') !== 'checkbox') {
+          this._setChangedAttribute(button, 'aria-pressed', String(active));
+        }
+      }
+    }
   }
 
   _styles() {
@@ -1179,6 +2245,121 @@ class JukeboxCard extends HTMLElement {
         overflow: hidden;
         text-overflow: ellipsis;
         white-space: nowrap;
+      }
+
+      /* Opt-in ordering uses the existing tab row; no reserved toolbar. */
+      .jukebox-order-bar {
+        display: flex;
+        align-items: center;
+        min-width: 0;
+        width: 100%;
+      }
+
+      .jukebox-order-bar > .jukebox-speaker-tabs,
+      .jukebox-order-bar > .jukebox-source-tabs {
+        flex: 1 1 0;
+        min-width: 0;
+      }
+
+      .jukebox-order-speakers {
+        background-color: var(--divider-color, rgba(142, 142, 147, 0.3));
+      }
+
+      .jukebox-order-speakers > .jukebox-speaker-tabs {
+        background: transparent;
+      }
+
+      .jukebox-order-toggle {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        flex: 0 0 36px;
+        width: 36px;
+        height: 40px;
+        margin: 0 8px 0 0;
+        padding: 0;
+        border: 0;
+        border-radius: 6px;
+        background: transparent;
+        color: var(--secondary-text-color, #666);
+        cursor: pointer;
+      }
+
+      /* Align the 20px selection icon with the media checkbox column. */
+      .jukebox-media-select-toggle {
+        margin: 0;
+        margin-inline-start: 8px;
+      }
+
+      .jukebox-order-toggle:disabled {
+        opacity: 0.45;
+        cursor: default;
+      }
+
+      .jukebox-order-toggle ha-icon,
+      .jukebox-order-handle ha-icon {
+        --mdc-icon-size: 20px;
+        pointer-events: none;
+      }
+
+      .jukebox-order-handle {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        flex: 0 0 26px;
+        width: 26px;
+        height: 32px;
+        color: var(--secondary-text-color, #666);
+        cursor: grab;
+        touch-action: none;
+        user-select: none;
+      }
+
+      /* Keep 44px media rows unchanged: 28px handle + 16px row padding. */
+      .jukebox-music-row > .jukebox-order-handle {
+        height: 28px;
+      }
+
+      .jukebox-order-editing [data-reorder-id] {
+        cursor: default;
+        user-select: none;
+      }
+
+      .jukebox-order-editing .jukebox-music-row[data-reorder-id] > ha-icon:last-of-type {
+        display: none;
+      }
+
+      .jukebox-order-link-label {
+        display: contents;
+      }
+
+      .jukebox-order-editing .jukebox-station-button[data-reorder-id] {
+        gap: 4px;
+        padding-inline: 4px;
+      }
+
+      .jukebox-order-editing .jukebox-order-link-label {
+        display: block;
+        min-width: 0;
+        overflow: hidden;
+        white-space: nowrap;
+        text-overflow: ellipsis;
+      }
+
+      .jukebox-order-dragging {
+        outline: 2px solid var(--primary-color, #03a9f4);
+        outline-offset: -2px;
+        opacity: 0.75;
+      }
+
+      .jukebox-order-dragging .jukebox-order-handle {
+        cursor: grabbing;
+      }
+
+      .jukebox-order-toggle:focus-visible,
+      .jukebox-order-editing .jukebox-station-button:focus-visible {
+        outline: 2px solid var(--primary-color, #039be5);
+        outline-offset: -2px;
       }
 
       .jukebox-media-row {
@@ -1342,11 +2523,124 @@ class JukeboxCard extends HTMLElement {
         min-width: 0;
       }
 
+      /* Match the media rows: 8px inset, 20px icon, 12px gap and
+         a 44px minimum height. Sibling buttons keep selection, playback
+         and repeat separate, without nested interactive elements. */
+      .jukebox-media-selection-bar {
+        position: relative;
+        display: flex;
+        align-items: stretch;
+        width: 100%;
+        min-width: 0;
+        min-height: 44px;
+        border-radius: 6px;
+      }
+
+      .jukebox-media-select-all,
+      .jukebox-media-play-selected,
+      .jukebox-media-repeat {
+        display: flex;
+        align-items: center;
+        min-height: 44px;
+        padding: 8px;
+        border: 0;
+        border-radius: 6px;
+        background: transparent;
+        color: var(--primary-text-color, #212121);
+        font: inherit;
+        font-size: 14px;
+        text-align: left;
+        cursor: pointer;
+        -webkit-tap-highlight-color: transparent;
+      }
+
+      .jukebox-media-select-all {
+        flex: 0 0 auto;
+        padding-inline-end: 12px;
+      }
+
+      .jukebox-media-play-selected {
+        position: static;
+        flex: 1 1 auto;
+        min-width: 0;
+        padding-inline-start: 0;
+      }
+
+      .jukebox-media-repeat {
+        flex: 0 0 auto;
+        padding-inline-start: 12px;
+        color: var(--secondary-text-color, #666);
+      }
+
+      .jukebox-media-repeat[aria-pressed="true"] {
+        color: var(--primary-color, #03a9f4);
+      }
+
+      /* Center the circular play control across the entire row,
+         preserving the separate select-all and playback hit areas. */
+      .jukebox-media-play-selected::before,
+      .jukebox-media-play-selected ha-icon {
+        position: absolute;
+        top: 50%;
+        left: 50%;
+        transform: translate(-50%, -50%);
+        pointer-events: none;
+      }
+
+      .jukebox-media-play-selected::before {
+        content: "";
+        width: 32px;
+        height: 32px;
+        border-radius: 50%;
+        background: var(--secondary-text-color, #666);
+      }
+
+      .jukebox-media-play-selected ha-icon {
+        color: var(--card-background-color, var(--primary-background-color, #fff));
+      }
+
+      .jukebox-media-select-all[aria-checked="true"],
+      .jukebox-media-select-all[aria-checked="mixed"],
+      .jukebox-track-checked > ha-icon:first-child {
+        color: var(--primary-color, #03a9f4);
+      }
+
+      .jukebox-media-play-selected ha-icon,
+      .jukebox-media-select-all ha-icon,
+      .jukebox-media-repeat ha-icon {
+        flex: 0 0 auto;
+        --mdc-icon-size: 20px;
+      }
+
+      .jukebox-media-select-all:hover:not(:disabled),
+      .jukebox-media-play-selected:hover:not(:disabled),
+      .jukebox-media-repeat:hover:not(:disabled) {
+        background: var(--secondary-background-color, rgba(128,128,128,.08));
+      }
+
+      .jukebox-media-select-all:disabled,
+      .jukebox-media-play-selected:disabled,
+      .jukebox-media-repeat:disabled {
+        opacity: 0.45;
+        cursor: default;
+      }
+
+      .jukebox-media-select-all:focus-visible,
+      .jukebox-media-play-selected:focus-visible,
+      .jukebox-media-repeat:focus-visible {
+        outline: 2px solid var(--primary-color, #039be5);
+        outline-offset: -2px;
+      }
+
       .jukebox-music-status {
         padding: 12px 8px;
         color: var(--secondary-text-color, #666);
         font-size: 13px;
         overflow-wrap: anywhere;
+      }
+
+      .jukebox-media-queue-status {
+        padding: 4px 8px 8px;
       }
 
       .jukebox-music-list {
