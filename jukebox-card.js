@@ -41,9 +41,34 @@
  *   current folder. Links and subfolders are not included.
  *   The checkbox on the selection row toggles all tracks; click the
  *   remaining playback area or centered play icon to start playback.
- *   On players with repeat support, toggle the repeat icon to loop the
- *   selected tracks. Repeat is applied after queue submission, and reset
- *   is requested on ordinary playback, non-repeating selection or Stop.
+ *   On players with repeat support, select 3× or 5× for that many complete
+ *   plays of the selection, or the repeat icon for indefinite looping.
+ *   Select one option at a time; deselect it for one play. Finite repeats
+ *   enqueue consecutive copies of the selection with player repeat off
+ *   (up to 1000 submitted tracks); the player must support duplicate
+ *   queue items. Turn off player Autoplay to end playback after the queue.
+ *   Player repeat is applied after queue submission; a reset is requested
+ *   on ordinary playback, finite or non-repeating selection, or Stop.
+ *   Repeated tracks show 3×, 5× or the repeat icon beside their play icon.
+ *   Indicators show the chosen or inferred count, not remaining plays, and
+ *   are cleared on Stop, new playback or detected completion.
+ *   With Music Assistant versions exposing queue items via get_queue,
+ *   indicators are also inferred from the active queue on dashboard load,
+ *   speaker/tab changes and periodic refresh. No additional HA entities,
+ *   configuration or Music Assistant credentials are required.
+ *   Repeat all shows the repeat icon; repeat off shows 3× or 5× only when
+ *   each distinct track in the complete queue occurs exactly 3 or 5 times.
+ *   Matching uses local media IDs or resolved HA media URLs (including
+ *   Music Assistant builtin track and sound_effect URIs), not filenames.
+ *   For repeat indicators, builtin URLs with an authSig field (which may
+ *   be redacted) via an unlisted local network address may match the full
+ *   path under media_folder. Conflicting unlisted addresses for the same
+ *   path prevent queue-based repeat inference.
+ *   Reconstruction is best-effort (up to 1000 queue items); edited queues,
+ *   removed played items or inaccessible metadata may prevent restoration.
+ *   Queue summaries are checked before fetching the complete item list.
+ *   Inferred indicators expire if verification becomes unavailable; exact
+ *   local selections remain supported without queue access.
  *   Repeat setting failures do not block playback and are reported when
  *   unconfirmed.
  *   Tracks are queued in visible order (replace first, then add); player
@@ -76,8 +101,12 @@ class JukeboxCard extends HTMLElement {
     this._musicButtons = [];
     this._mediaSelecting = false;
     this._selectedMedia = new Set();
-    this._mediaRepeat = false;
+    this._mediaRepeatCount = 1;
     this._repeatRequests = new Map();
+    this._repeatTargets = new Map();
+    this._repeatQueueReads = new Map();
+    this._repeatQueueTimer = null;
+    this._repeatQueueFocus = null;
     this._playbackIntents = new Map();
     this._mediaQueueJob = null;
     this._mediaQueueErrors = new Map();
@@ -86,7 +115,7 @@ class JukeboxCard extends HTMLElement {
     this._mediaSelectBar = null;
     this._mediaSelectAllButton = null;
     this._mediaPlaySelectedButton = null;
-    this._mediaRepeatButton = null;
+    this._mediaRepeatButtons = [];
     this._mediaQueueStatus = null;
     this._orderEditing = false;
     this._orderButton = null;
@@ -113,6 +142,7 @@ class JukeboxCard extends HTMLElement {
   connectedCallback() {
     this._syncListRefresh();
     this._syncListHeight();
+    this._syncRepeatQueuePolling();
     if (this._built && this._config?.source_layout === 'list' &&
         this._musicList && !this._musicLoading) {
       this._loadMusic(true);
@@ -124,6 +154,8 @@ class JukeboxCard extends HTMLElement {
     this._setOrderEditing(false, false);
     this._stopListRefresh();
     this._stopListHeight();
+    this._stopRepeatQueuePolling();
+    this._repeatQueueReads.clear();
   }
 
   _stopListRefresh() {
@@ -288,13 +320,16 @@ class JukeboxCard extends HTMLElement {
     this._setMediaSelecting(false);
     if (this._mediaQueueJob) this._mediaQueueJob.cancelled = true;
     this._playbackIntents.clear();
+    this._stopRepeatQueuePolling();
+    this._repeatQueueReads.clear();
+    for (const entityId of this._repeatTargets.keys()) this._clearRepeatTargets(entityId);
     this._mediaQueueErrors.clear();
     this._mediaSelectionView = null;
     this._mediaSelectButton = null;
     this._mediaSelectBar = null;
     this._mediaSelectAllButton = null;
     this._mediaPlaySelectedButton = null;
-    this._mediaRepeatButton = null;
+    this._mediaRepeatButtons = [];
     this._mediaQueueStatus = null;
     this._setOrderEditing(false, false);
     this._orderButton = null;
@@ -1104,29 +1139,40 @@ class JukeboxCard extends HTMLElement {
     play.appendChild(icon);
     play.addEventListener('click', () => this._playSelectedMedia());
 
-    const repeat = document.createElement('button');
-    repeat.type = 'button';
-    repeat.className = 'jukebox-media-repeat';
-    repeat.title = 'Repeat selected tracks';
-    repeat.setAttribute('aria-label', repeat.title);
-    repeat.setAttribute('aria-pressed', 'false');
-    repeat.hidden = true;
-    const repeatIcon = document.createElement('ha-icon');
-    repeatIcon.setAttribute('icon', 'mdi:repeat');
-    repeat.appendChild(repeatIcon);
-    repeat.addEventListener('click', () => {
-      if (!this._mediaSelecting || !this._supportsMediaRepeat() || this._mediaQueueJob) return;
-      this._mediaRepeat = !this._mediaRepeat;
-      this._syncMediaSelection();
+    const repeatButtons = [3, 5, Infinity].map((count) => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'jukebox-media-repeat';
+      button.hidden = true;
+      if (count === Infinity) {
+        // Preserve the original native repeat icon and appearance.
+        button.title = 'Repeat selected tracks indefinitely';
+        const repeatIcon = document.createElement('ha-icon');
+        repeatIcon.setAttribute('icon', 'mdi:repeat');
+        button.appendChild(repeatIcon);
+      } else {
+        button.classList.add('jukebox-media-repeat-count');
+        button.title = 'Play selected tracks ' + count + ' times';
+        button.textContent = count + '×';
+      }
+      button.setAttribute('aria-label', button.title);
+      button.setAttribute('aria-pressed', 'false');
+      button.addEventListener('click', () => {
+        if (!this._mediaSelecting || !this._supportsMediaRepeat() || this._mediaQueueJob || button.disabled) return;
+        this._mediaRepeatCount = this._mediaRepeatCount === count ? 1 : count;
+        this._mediaQueueErrors.delete(this._selectedSpeaker);
+        this._syncMediaSelection();
+      });
+      return { count, button };
     });
 
-    bar.append(selectAll, play, repeat);
+    bar.append(selectAll, play, ...repeatButtons.map(({ button }) => button));
     section.append(bar, this._buildMediaQueueStatus());
 
     this._mediaSelectBar = bar;
     this._mediaSelectAllButton = selectAll;
     this._mediaPlaySelectedButton = play;
-    this._mediaRepeatButton = repeat;
+    this._mediaRepeatButtons = repeatButtons;
     return section;
   }
 
@@ -1138,7 +1184,7 @@ class JukeboxCard extends HTMLElement {
       this._mediaQueueErrors.delete(this._selectedSpeaker);
     }
     this._mediaSelecting = selecting;
-    this._mediaRepeat = false;
+    this._mediaRepeatCount = 1;
     if (this._selectedMedia.size) this._selectedMedia = new Set();
     this._syncMediaSelection();
   }
@@ -1184,7 +1230,7 @@ class JukeboxCard extends HTMLElement {
       this._selectedMedia = new Set();
     }
     const selecting = this._mediaSelecting;
-    if (!selecting || !repeatAvailable) this._mediaRepeat = false;
+    if (!selecting || !repeatAvailable) this._mediaRepeatCount = 1;
     const busy = Boolean(job);
     const blocked = Boolean(job && job.entityId === this._selectedSpeaker);
     const disabled = busy || (this._musicLoading && this._musicSignature === null);
@@ -1204,7 +1250,7 @@ class JukeboxCard extends HTMLElement {
     if (previous && !rowsChanged && previous.stations === stations &&
         previous.selected === this._selectedMedia && previous.selecting === selecting &&
         previous.available === available && previous.visible === visible &&
-        previous.repeatAvailable === repeatAvailable && previous.repeat === this._mediaRepeat &&
+        previous.repeatAvailable === repeatAvailable && previous.repeatCount === this._mediaRepeatCount &&
         previous.busy === busy && previous.blocked === blocked && previous.disabled === disabled) {
       this._syncMediaQueueStatus();
       return;
@@ -1212,7 +1258,7 @@ class JukeboxCard extends HTMLElement {
     this._mediaSelectionView = {
       music, musicCount: music.length, stations, urls, selected: this._selectedMedia,
       selecting, available, visible, busy, blocked, disabled,
-      repeatAvailable, repeat: this._mediaRepeat,
+      repeatAvailable, repeatCount: this._mediaRepeatCount,
     };
 
     for (const button of stations) {
@@ -1248,17 +1294,19 @@ class JukeboxCard extends HTMLElement {
       this._mediaPlaySelectedButton.disabled = disabled || !count;
     }
 
-    const repeatButton = this._mediaRepeatButton;
-    if (repeatButton.hidden !== !repeatAvailable) repeatButton.hidden = !repeatAvailable;
-    if (repeatButton.disabled !== disabled) repeatButton.disabled = disabled;
-    attr(repeatButton, 'aria-pressed', String(this._mediaRepeat));
+    this._mediaSelectBar.classList.toggle('jukebox-repeat-options', repeatAvailable);
+    for (const { count: repeatCount, button } of this._mediaRepeatButtons) {
+      if (button.hidden !== !repeatAvailable) button.hidden = !repeatAvailable;
+      if (button.disabled !== disabled) button.disabled = disabled;
+      attr(button, 'aria-pressed', String(this._mediaRepeatCount === repeatCount));
+    }
 
     for (const button of music) {
       const checked = selecting && this._selectedMedia.has(button.dataset.stationUrl);
       attr(button.firstElementChild, 'icon', selecting
         ? (checked ? 'mdi:checkbox-marked' : 'mdi:checkbox-blank-outline') : 'mdi:music-note');
       // The original trailing play icon is hidden only while selecting.
-      if (button.children[2].hidden !== selecting) button.children[2].hidden = selecting;
+      if (button.children[3].hidden !== selecting) button.children[3].hidden = selecting;
       button.classList.toggle('jukebox-track-checked', checked);
       const rowDisabled = selecting ? disabled : blocked;
       if (button.disabled !== rowDisabled) button.disabled = rowDisabled;
@@ -1318,13 +1366,24 @@ class JukeboxCard extends HTMLElement {
     const entityId = this._selectedSpeaker;
     const hass = this._hass;
     const repeatSupported = this._supportsMediaRepeat(entityId, hass);
-    const repeat = repeatSupported && this._mediaRepeat;
+    const repeatCount = repeatSupported ? this._mediaRepeatCount : 1;
+    const indefinite = repeatCount === Infinity;
+    const total = tracks.length * (indefinite ? 1 : repeatCount);
+    // Finite repetition expands the queue. Limit this new mode without
+    // changing the behavior of ordinary or indefinitely repeated queues.
+    if (repeatCount > 1 && !indefinite && total > 1000) {
+      this._mediaQueueErrors.set(entityId, 'Repeat selection exceeds 1000 tracks. Select fewer tracks or repeats.');
+      this._syncMediaQueueStatus();
+      return;
+    }
     const job = {
-      entityId, hass, config: this._config, total: tracks.length, completed: 0,
+      entityId, hass, config: this._config, total, completed: 0,
       repeatSupported,
       cancelled: false, inFlight: false, stopRequested: false, stopAfterPending: false, stopPromise: null,
     };
     const intent = {};
+    this._clearRepeatTargets(entityId);
+    this._invalidateRepeatQueue(entityId);
     this._mediaQueueJob = job;
     this._playbackIntents.set(entityId, intent);
     this._mediaQueueErrors.delete(entityId);
@@ -1342,8 +1401,9 @@ class JukeboxCard extends HTMLElement {
           job.inFlight = false;
         }
       }
-      for (const track of tracks) {
-        if (job.cancelled) break;
+      for (let i = 0; i < job.total && !job.cancelled; i++) {
+        // Repeat the complete visible sequence rather than each track.
+        const track = tracks[i % tracks.length];
         job.inFlight = true;
         try {
           if (!job.completed) {
@@ -1365,7 +1425,7 @@ class JukeboxCard extends HTMLElement {
       // Always set the mode on the new queue. Never loop an incomplete
       // selection after a partial submission failure.
       if (repeatSupported && !job.cancelled && job.completed) {
-        const mode = repeat && job.completed === job.total ? 'all' : 'off';
+        const mode = indefinite && job.completed === job.total ? 'all' : 'off';
         job.inFlight = true;
         try {
           const applied = await this._applyPlaybackRepeat(entityId, hass, mode,
@@ -1395,6 +1455,20 @@ class JukeboxCard extends HTMLElement {
       }
       this._mediaQueueJob = null;
       if (job.config === this._config) {
+        if (!job.cancelled && this._playbackIntents.get(entityId) === intent) {
+          // Let MA's queue update settle. Do not infer successful repetition
+          // from a locally known partial or failed submission.
+          this._invalidateRepeatQueue(entityId, 5000, failure ? {
+            urls: tracks.map((track) => track.url), completed: job.completed, total: job.total,
+          } : null);
+        }
+        if (repeatCount > 1 && !failure && !job.cancelled && job.completed === job.total &&
+            this._playbackIntents.get(entityId) === intent) {
+          this._repeatTargets.set(entityId, {
+            urls: new Set(tracks.map((track) => track.url)), count: repeatCount,
+            seenActive: false, timer: null,
+          });
+        }
         const stopError = stopResult && this._stopError(stopResult);
         if (stopError) {
           this._mediaQueueErrors.set(entityId, stopError);
@@ -1446,7 +1520,7 @@ class JukeboxCard extends HTMLElement {
     this._musicLoading = true;
     if (!background) {
       this._selectedMedia = new Set();
-      this._mediaRepeat = false;
+      this._mediaRepeatCount = 1;
       this._musicSignature = null;
       this._prepareMusicList();
       this._setMusicStatus('Loading music…');
@@ -1516,7 +1590,7 @@ class JukeboxCard extends HTMLElement {
       this._cacheMusicFolder(folder.id, directories, links);
 
       for (const link of links) {
-        const button = this._buildMusicRow(link.name, 'mdi:music-note', 'mdi:play');
+        const button = this._buildMusicRow(link.name, 'mdi:music-note', 'mdi:play', true);
         button.dataset.stationUrl = link.url;
         button.dataset.mediaContentType = link.media_content_type;
         button.addEventListener('click', () => {
@@ -1547,7 +1621,7 @@ class JukeboxCard extends HTMLElement {
     }
   }
 
-  _buildMusicRow(title, leadingIcon, trailingIcon) {
+  _buildMusicRow(title, leadingIcon, trailingIcon, repeatMarker = false) {
     const button = document.createElement('button');
     button.type = 'button';
     button.className = 'jukebox-music-row';
@@ -1558,6 +1632,18 @@ class JukeboxCard extends HTMLElement {
     name.className = 'jukebox-music-name';
     name.textContent = title;
     button.append(leading, name);
+    if (repeatMarker) {
+      const marker = document.createElement('span');
+      marker.className = 'jukebox-music-repeat-marker';
+      marker.setAttribute('role', 'img');
+      marker.hidden = true;
+      const icon = document.createElement('ha-icon');
+      icon.setAttribute('icon', 'mdi:repeat');
+      icon.setAttribute('aria-hidden', 'true');
+      const count = document.createElement('span');
+      marker.append(icon, count);
+      button.appendChild(marker);
+    }
     if (trailingIcon) {
       const trailing = document.createElement('ha-icon');
       trailing.setAttribute('icon', trailingIcon);
@@ -1631,7 +1717,9 @@ class JukeboxCard extends HTMLElement {
     if (!this._selectedSpeaker) return;
     const entityId = this._selectedSpeaker;
     const hass = this._hass;
-    this._mediaRepeat = false;
+    this._mediaRepeatCount = 1;
+    this._clearRepeatTargets(entityId);
+    this._invalidateRepeatQueue(entityId);
     const job = this._mediaQueueJob;
     if (job?.entityId === this._selectedSpeaker) {
       if (!job.stopRequested) {
@@ -1709,6 +1797,8 @@ class JukeboxCard extends HTMLElement {
     const { stationUrl, mediaContentType } = button.dataset;
     const repeatSupported = this._supportsMediaRepeat(entityId, hass);
     const request = { pending: repeatSupported };
+    this._clearRepeatTargets(entityId);
+    this._invalidateRepeatQueue(entityId);
     this._playbackIntents.set(entityId, request);
     const current = () => this._playbackIntents.get(entityId) === request;
     this._mediaQueueErrors.delete(entityId);
@@ -1825,13 +1915,14 @@ class JukeboxCard extends HTMLElement {
     }
   }
 
-  _resolvedLocalMediaIdentity(value) {
+  _resolvedLocalMediaIdentity(value, allowQueueAlias = false, onAlias = null) {
     let source = String(value || '').trim();
-    // Music Assistant may expose the original HTTP URL inside a builtin
-    // track URI. Decode only an outer encoding, never an already raw URL.
-    if (source.startsWith('builtin://track/')) {
-      source = source.slice('builtin://track/'.length);
-      if (!/^https?:\/\//i.test(source)) {
+    // Music Assistant may wrap an HA media URL as a builtin track or
+    // sound effect. Decode only an outer encoding, never an already raw URL.
+    const builtin = source.match(/^builtin:\/\/(?:track|sound_effect)\//);
+    if (builtin) {
+      source = source.slice(builtin[0].length);
+      if (!/^https?:\/\//i.test(source) && !source.startsWith('/media/')) {
         try {
           source = decodeURIComponent(source);
         } catch (_error) {
@@ -1840,7 +1931,7 @@ class JukeboxCard extends HTMLElement {
       }
     }
 
-    let path;
+    let path, aliasOrigin = null;
     if (source.startsWith('/media/')) {
       path = source.split(/[?#]/)[0];
     } else if (/^https?:\/\//i.test(source)) {
@@ -1855,7 +1946,13 @@ class JukeboxCard extends HTMLElement {
           this._hass?.config?.external_url,
           this._hass?.auth?.data?.hassUrl,
         ];
-        if (typeof this._hass?.hassUrl === 'function') bases.push(this._hass.hassUrl(''));
+        if (typeof this._hass?.hassUrl === 'function') {
+          try {
+            bases.push(this._hass.hassUrl(''));
+          } catch (_error) {
+            // The other origins remain usable during connection changes.
+          }
+        }
         const knownOrigin = bases.some((base) => {
           if (!base) return false;
           try {
@@ -1864,7 +1961,13 @@ class JukeboxCard extends HTMLElement {
             return false;
           }
         });
-        if (!knownOrigin) return '';
+        if (!knownOrigin) {
+          // MA may use HA's automatically discovered LAN address even when
+          // the dashboard is opened via a different origin. Restrict this
+          // fallback to the read-only repeat analysis of signed builtin URLs.
+          if (!allowQueueAlias || !builtin || !this._isLocalQueueUrl(url)) return '';
+          aliasOrigin = url.origin;
+        }
         path = url.pathname;
       } catch (_error) {
         return '';
@@ -1876,7 +1979,26 @@ class JukeboxCard extends HTMLElement {
     // /media/<directory key>/<path> maps to the HA media-source ID.
     const identifier = path.slice('/media/'.length);
     if (!identifier.includes('/')) return '';
-    return this._localMediaIdentity('media-source://media_source/' + identifier);
+    const identity = this._localMediaIdentity('media-source://media_source/' + identifier);
+    if (aliasOrigin) {
+      const folder = this._localMediaIdentity(this._config?.media_folder).replace(/\/+$/, '');
+      // Match the entire directory and filename, never just the basename.
+      // Reject aliases outside the configured media tree.
+      if (!folder || !identity.startsWith(folder + '/') ||
+          identity.slice('local:media-source://media_source/'.length)
+            .split('/').some((part) => part === '.' || part === '..')) return '';
+      onAlias?.(aliasOrigin);
+    }
+    return identity;
+  }
+
+  _isLocalQueueUrl(url) {
+    // authSig may be empty because MA redacts it in the queue response.
+    if (!url.searchParams.has('authSig') || url.username || url.password) return false;
+    const host = url.hostname.toLowerCase();
+    return host === 'localhost' || host.endsWith('.local') ||
+      /^(?:10\.|127\.|192\.168\.|172\.(?:1[6-9]|2[0-9]|3[01])\.|169\.254\.)[0-9.]+$/.test(host) ||
+      /^\[(?:::1|(?:f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):[0-9a-f:]+)\]$/.test(host);
   }
 
   _cacheMusicFolder(folderId, directories, links) {
@@ -2012,13 +2134,483 @@ class JukeboxCard extends HTMLElement {
     }
   }
 
+  _stopRepeatQueuePolling() {
+    if (this._repeatQueueTimer !== null) {
+      clearInterval(this._repeatQueueTimer);
+      this._repeatQueueTimer = null;
+    }
+    this._setRepeatQueueFocus(null);
+  }
+
+  _cancelRepeatQueueRead(entityId, retryImmediately = true) {
+    const read = this._repeatQueueReads.get(entityId);
+    if (!read?.request) return;
+    read.request.cancel?.();
+    read.request = null;
+    if (retryImmediately) {
+      read.nextAt = 0;
+      read.signature = null;
+    }
+  }
+
+  _setRepeatQueueFocus(entityId) {
+    if (this._repeatQueueFocus === entityId) return;
+    this._cancelRepeatQueueRead(this._repeatQueueFocus);
+    this._repeatQueueFocus = entityId;
+    const read = this._repeatQueueReads.get(entityId);
+    if (read) read.nextAt = 0;
+  }
+
+  _repeatQueueServiceAvailable() {
+    const service = this._hass?.services?.music_assistant?.get_queue;
+    // Older MA integrations expose get_queue without item-list support.
+    return Boolean(service && typeof this._hass.callWS === 'function' &&
+      (!service.fields || Object.prototype.hasOwnProperty.call(service.fields, 'limit') ||
+        Object.values(service.fields).some((section) =>
+          section?.fields && Object.prototype.hasOwnProperty.call(section.fields, 'limit'))));
+  }
+
+  _repeatQueueVisible() {
+    return Boolean(this.isConnected && this._built && this._config?.media_folder &&
+      (this._config.source_layout === 'list' || this._mode === 'music'));
+  }
+
+  _syncRepeatQueuePolling() {
+    if (!this._repeatQueueVisible() || !this._repeatQueueServiceAvailable()) {
+      this._stopRepeatQueuePolling();
+      return;
+    }
+    if (this._repeatQueueTimer === null) {
+      this._repeatQueueTimer = setInterval(() => this._pollRepeatQueue(), 5000);
+    }
+    this._pollRepeatQueue();
+  }
+
+  _repeatMediaIdentity(value, onAlias = null) {
+    return this._localMediaIdentity(value) || this._resolvedLocalMediaIdentity(value, true, onAlias);
+  }
+
+  _newRepeatQueueRead(delay = 0, failedSubmission = null) {
+    return {
+      lastAt: 0, nextAt: 0, retryAt: 0, holdUntil: Date.now() + delay,
+      signature: null, request: null, snapshot: null, fullAt: 0,
+      suppression: failedSubmission ? {
+        identities: new Set(failedSubmission.urls.map((url) => this._repeatMediaIdentity(url)).filter(Boolean)),
+        // A rejected service call might still have queued one more item.
+        maxSubmitted: Math.min(failedSubmission.total, failedSubmission.completed + 1),
+        queueId: null, queueIds: null,
+      } : null,
+    };
+  }
+
+  _invalidateRepeatQueue(entityId, delay = 15000, failedSubmission = null) {
+    // Replacing the record invalidates late responses without blocking playback.
+    if (!this._repeatQueueReads.has(entityId) && !this._repeatQueueServiceAvailable()) return;
+    this._cancelRepeatQueueRead(entityId);
+    this._repeatQueueReads.set(entityId, this._newRepeatQueueRead(delay, failedSubmission));
+  }
+
+  _repeatQueueContext(entityId) {
+    const state = this._hass?.states?.[entityId];
+    const attrs = state?.attributes || {};
+    const intent = this._playbackIntents.get(entityId);
+    if (!this._repeatQueueVisible() || document.visibilityState === 'hidden' ||
+        !this._repeatQueueServiceAvailable() || this._selectedSpeaker !== entityId ||
+        !['playing', 'paused', 'buffering'].includes(state?.state) || !attrs.active_queue ||
+        this._mediaQueueJob?.entityId === entityId || intent?.pending || intent?.playing) return null;
+    return { state, attrs, queueId: String(attrs.active_queue) };
+  }
+
+  _queueMediaKey(item, onAlias = null) {
+    // Queue item IDs identify occurrences, not tracks. Resolve the media
+    // identity instead, ignoring signed URL query strings only for known
+    // HA media-source URLs. Never guess from a basename or display title.
+    const media = item?.media_item;
+    const stream = item?.stream_details || item?.streamdetails;
+    const candidates = [media?.uri, item?.uri, item?.media_content_id, media?.item_id, stream?.item_id]
+      .filter((value) => typeof value === 'string' && value.trim());
+    for (const source of candidates) {
+      const identity = this._repeatMediaIdentity(source, onAlias);
+      if (identity) return identity;
+    }
+    // Opaque provider URIs are useful for counting the complete queue, but
+    // cannot be matched to a local media row. Plain titles are not IDs.
+    const uri = candidates.find((value) => /^[a-z][a-z0-9+.-]*:\/\//i.test(value));
+    return uri ? 'uri:' + uri : '';
+  }
+
+  async _fetchRepeatQueue(entityId, current, data = {}) {
+    if (!current()) return null;
+    const result = await this._hass.callWS({
+      type: 'call_service', domain: 'music_assistant', service: 'get_queue',
+      target: { entity_id: entityId }, service_data: data, return_response: true,
+    });
+    return current() ? result?.response?.[entityId] || null : null;
+  }
+
+  _repeatQueueMetadataValid(queue, queueId) {
+    return queue && queue.active === true && String(queue.queue_id) === queueId &&
+      ['off', 'one', 'all'].includes(queue.repeat_mode) &&
+      Number.isInteger(queue.items) && queue.items >= 0 &&
+      (!queue.items || typeof queue.current_item?.queue_item_id === 'string');
+  }
+
+  _repeatQueueMetadataMatches(a, b) {
+    return a.items === b.items && a.repeat_mode === b.repeat_mode &&
+      a.shuffle_enabled === b.shuffle_enabled && String(a.queue_id) === String(b.queue_id);
+  }
+
+  async _readRepeatQueue(entityId, summary, current) {
+    const pageSize = 200;
+    const queueId = String(summary.queue_id);
+    const compatible = (page, offset) =>
+      this._repeatQueueMetadataValid(page, queueId) && this._repeatQueueMetadataMatches(page, summary) &&
+      Array.isArray(page.queue_items) &&
+      page.queue_items.length === Math.min(pageSize, summary.items - offset);
+    const collect = async () => {
+      const ids = [], keys = [], currentIds = [], aliasOrigins = [];
+      const aliases = new Map();
+      let aliasConflict = false;
+      for (let offset = 0; offset < summary.items; offset += pageSize) {
+        const page = await this._fetchRepeatQueue(entityId, current,
+          { limit: pageSize, ...(offset ? { offset } : {}) });
+        if (page && !Array.isArray(page.queue_items)) throw new Error('Queue items unavailable');
+        if (!compatible(page, offset)) return null;
+        currentIds.push(page.current_item.queue_item_id);
+        for (const item of page.queue_items) {
+          ids.push(item?.queue_item_id);
+          let origin = null;
+          const key = this._queueMediaKey(item, (value) => { origin = value; });
+          keys.push(key);
+          aliasOrigins.push(origin);
+          if (origin) {
+            // Two different unverified LAN origins for one path may
+            // represent different files. Do not infer a repeat by merging them.
+            if (aliases.has(key) && aliases.get(key) !== origin) aliasConflict = true;
+            else aliases.set(key, origin);
+          }
+        }
+      }
+      const queueIds = new Set(ids);
+      if (ids.some((id) => typeof id !== 'string' || !id) || queueIds.size !== ids.length ||
+          (ids.length && (!queueIds.has(summary.current_item?.queue_item_id) ||
+            currentIds.some((id) => !queueIds.has(id))))) return null;
+      return { ids, keys, queueIds, aliasOrigins, aliasConflict };
+    };
+    const first = await collect();
+    if (!first) return null;
+    if (summary.items > pageSize) {
+      // A first-item check cannot detect same-size edits in later pages.
+      // Confirm the entire occurrence sequence before accepting a multipage
+      // snapshot. This is only done on full reads, not on summary checks.
+      const second = await collect();
+      if (!second || first.ids.some((id, i) => id !== second.ids[i] ||
+          first.keys[i] !== second.keys[i] || first.aliasOrigins[i] !== second.aliasOrigins[i])) return null;
+    }
+    return {
+      queueId, mode: summary.repeat_mode, queueIds: first.queueIds, keys: first.keys,
+      items: summary.items, shuffle: summary.shuffle_enabled, aliasConflict: first.aliasConflict,
+      currentKey: this._queueMediaKey(summary.current_item),
+      identities: new Set(first.keys.filter((key) => key.startsWith('local:'))),
+    };
+  }
+
+  _repeatQueueSnapshotReusable(snapshot, summary, fullAt) {
+    return snapshot && Date.now() - fullAt < 60000 &&
+      snapshot.queueId === String(summary.queue_id) && snapshot.mode === summary.repeat_mode &&
+      snapshot.items === summary.items && snapshot.shuffle === summary.shuffle_enabled &&
+      (!summary.items || snapshot.queueIds.has(summary.current_item?.queue_item_id)) &&
+      (!summary.next_item?.queue_item_id || snapshot.queueIds.has(summary.next_item.queue_item_id));
+  }
+
+  _inferQueueRepeat(snapshot) {
+    if (snapshot.aliasConflict || !snapshot.identities.size) return 1;
+    if (snapshot.mode === 'all') return Infinity;
+    // Native repeat-one is not the card's repeat-selection mode.
+    if (snapshot.mode !== 'off' || snapshot.keys.some((key) => !key)) return 1;
+    const counts = new Map();
+    for (const key of snapshot.keys) counts.set(key, (counts.get(key) || 0) + 1);
+    const count = counts.values().next().value;
+    return [3, 5].includes(count) && [...counts.values()].every((value) => value === count)
+      ? count : 1;
+  }
+
+  _applyQueueRepeat(entityId, snapshot, read) {
+    const count = this._inferQueueRepeat(snapshot);
+    const suppression = read.suppression;
+    if (suppression) {
+      // A partial local submission must not gain an inferred badge. Do
+      // not clear this guard on a transient idle notification.
+      if (!suppression.queueIds) {
+        const unrelated = suppression.identities.size && snapshot.identities.size &&
+          ![...snapshot.identities].some((id) => suppression.identities.has(id));
+        // Before the first verification, another client may have replaced
+        // the failed selection with the same tracks. A complete repeat
+        // pattern larger than the failed submission could have produced
+        // is evidence of a new or externally extended queue.
+        const exceedsSubmission = count > 1 && snapshot.items > suppression.maxSubmitted;
+        if (!unrelated && !exceedsSubmission) {
+          suppression.queueIds = snapshot.queueIds;
+          suppression.queueId = snapshot.queueId;
+          return false;
+        }
+      } else if (suppression.queueId === snapshot.queueId &&
+          [...snapshot.queueIds].some((id) => suppression.queueIds.has(id))) return false;
+      read.suppression = null;
+    }
+
+    const previous = this._repeatTargets.get(entityId);
+    if (previous && !previous.inferred) {
+      const known = new Set([...previous.urls].map((url) => this._repeatMediaIdentity(url)));
+      const sameSelection = count === previous.count && known.size === snapshot.identities.size &&
+        [...known].every((id) => snapshot.identities.has(id));
+      if (sameSelection) {
+        previous.queueId = snapshot.queueId;
+        previous.queueIds = snapshot.queueIds;
+        return false;
+      }
+      const sameQueue = previous.queueId === snapshot.queueId && previous.queueIds &&
+        [...snapshot.queueIds].some((id) => previous.queueIds.has(id));
+      const retainedItems = sameQueue && [...snapshot.queueIds].every((id) => previous.queueIds.has(id));
+      const modeChanged = snapshot.mode !== (previous.count === Infinity ? 'all' : 'off');
+      const differentTrack = snapshot.currentKey.startsWith('local:') && !known.has(snapshot.currentKey);
+      const compatibleTracks = snapshot.keys.length && snapshot.keys.every((key) => known.has(key));
+      // Keep a verified local count if MA merely removes played items.
+      // Before first verification a complete different repeat pattern
+      // takes precedence; opaque or partially consumed queues are ambiguous.
+      if (!modeChanged && !differentTrack &&
+          (retainedItems || (!previous.queueIds && count === 1 &&
+            (!snapshot.keys.every((key) => key.startsWith('local:')) ||
+              (compatibleTracks && snapshot.keys.length < known.size * previous.count))))) {
+        if (!previous.queueIds && compatibleTracks) {
+          previous.queueId = snapshot.queueId;
+          previous.queueIds = snapshot.queueIds;
+        }
+        return false;
+      }
+    }
+
+    if (count === 1) {
+      if (!previous) return false;
+      this._clearRepeatTargets(entityId);
+      return true;
+    }
+    if (previous?.inferred && previous.count === count && previous.queueId === snapshot.queueId &&
+        previous.identities.size === snapshot.identities.size &&
+        [...previous.identities].every((id) => snapshot.identities.has(id))) {
+      previous.observedAt = Date.now();
+      return false;
+    }
+    this._clearRepeatTargets(entityId);
+    this._repeatTargets.set(entityId, {
+      identities: snapshot.identities, count, inferred: true,
+      queueId: snapshot.queueId, observedAt: Date.now(), seenActive: true, timer: null,
+    });
+    return true;
+  }
+
+  _expireInferredRepeat(entityId) {
+    const target = this._repeatTargets.get(entityId);
+    if (target?.inferred && (!this._repeatQueueServiceAvailable() ||
+        Date.now() - target.observedAt >= 90000)) {
+      this._clearRepeatTargets(entityId);
+      return true;
+    }
+    return false;
+  }
+
+  async _pollRepeatQueue() {
+    const entityId = this._selectedSpeaker;
+    if (this._expireInferredRepeat(entityId)) this._update();
+    const context = this._repeatQueueContext(entityId);
+    if (!context) {
+      // Keep the UI focus during short idle/startup states. A genuine
+      // speaker/tab change can still request an immediate summary, while
+      // rapid state changes cannot bypass the normal minimum interval.
+      if (this._repeatQueueVisible() && document.visibilityState !== 'hidden' &&
+          this._repeatQueueServiceAvailable()) {
+        this._setRepeatQueueFocus(entityId);
+        this._cancelRepeatQueueRead(entityId, false);
+        const read = this._repeatQueueReads.get(entityId);
+        if (read) read.nextAt = Math.min(read.nextAt, read.lastAt + 5000);
+      } else {
+        this._setRepeatQueueFocus(null);
+      }
+      return;
+    }
+    this._setRepeatQueueFocus(entityId);
+    let read = this._repeatQueueReads.get(entityId);
+    if (!read) {
+      read = this._newRepeatQueueRead();
+      this._repeatQueueReads.set(entityId, read);
+    }
+    const now = Date.now();
+    if (read.request || now < read.holdUntil || now < read.retryAt) return;
+    const { attrs, state, queueId } = context;
+    const signature = JSON.stringify([queueId, state.state, attrs.repeat, attrs.shuffle,
+      this._repeatMediaIdentity(attrs.media_content_id) ||
+      String(attrs.media_content_id || attrs.media_title || '').split('?')[0]]);
+    if (now < read.nextAt && (read.signature === signature || now - read.lastAt < 5000)) return;
+
+    const request = { expired: false };
+    read.request = request;
+    read.lastAt = now;
+    read.nextAt = now + 30000;
+    read.signature = signature;
+    const sameContext = () => this._repeatQueueReads.get(entityId) === read &&
+      read.request === request && this._repeatQueueContext(entityId)?.queueId === queueId;
+    const current = () => !request.expired && sameContext();
+    const retry = (delay) => { read.retryAt = read.nextAt = Date.now() + delay; };
+    let timeout, changed = false;
+    try {
+      const result = await Promise.race([
+        (async () => {
+          // No limit requests the cached queue summary, not the item list.
+          const summary = await this._fetchRepeatQueue(entityId, current);
+          if (!this._repeatQueueMetadataValid(summary, queueId)) return { retry: 60000 };
+          if (summary.items > 1000) return { retry: 60000 };
+          const previous = this._repeatTargets.get(entityId);
+          const latestRepeat = this._hass.states[entityId]?.attributes?.repeat;
+          if (['off', 'one', 'all'].includes(latestRepeat) && latestRepeat !== summary.repeat_mode) return { retry: 5000 };
+          if (!summary.items || (!read.suppression && (!previous || previous.inferred) &&
+              (summary.repeat_mode === 'one' || (summary.repeat_mode === 'off' &&
+                summary.items % 3 !== 0 && summary.items % 5 !== 0)))) return { noPattern: true };
+          if (this._repeatQueueSnapshotReusable(read.snapshot, summary, read.fullAt)) {
+            return { snapshot: { ...read.snapshot, currentKey: this._queueMediaKey(summary.current_item) } };
+          }
+          const snapshot = await this._readRepeatQueue(entityId, summary, current);
+          return snapshot ? { snapshot, full: true } : { retry: 5000 };
+        })(),
+        new Promise((resolve, reject) => {
+          request.cancel = () => {
+            request.expired = true;
+            clearTimeout(timeout);
+            resolve(null);
+          };
+          timeout = setTimeout(() => {
+            request.expired = true;
+            reject(new Error('Queue verification timed out'));
+          }, 15000);
+        }),
+      ]);
+      if (!current()) return;
+      if (result.retry) {
+        retry(result.retry);
+        return;
+      }
+      if (result.noPattern) {
+        read.snapshot = null;
+        read.retryAt = 0;
+        if (this._repeatTargets.get(entityId)?.inferred) {
+          this._clearRepeatTargets(entityId);
+          changed = true;
+        }
+        return;
+      }
+      const snapshot = result.snapshot;
+      const latest = this._hass.states[entityId]?.attributes || {};
+      const local = this._repeatMediaIdentity(latest.media_content_id);
+      if ((!local || snapshot.identities.has(local)) &&
+          (!['off', 'one', 'all'].includes(latest.repeat) || latest.repeat === snapshot.mode)) {
+        read.retryAt = 0;
+        read.snapshot = snapshot;
+        if (result.full) read.fullAt = Date.now();
+        changed = this._applyQueueRepeat(entityId, snapshot, read);
+      } else {
+        read.snapshot = null;
+        retry(5000);
+      }
+    } catch (_error) {
+      if (sameContext()) retry(60000);
+    } finally {
+      clearTimeout(timeout);
+      const valid = sameContext();
+      if (read.request === request) {
+        read.request = null;
+        if (!valid) {
+          read.nextAt = 0;
+          read.signature = null;
+        }
+      }
+      if (valid && changed) this._update();
+    }
+  }
+
+  _clearRepeatTargets(entityId) {
+    const target = this._repeatTargets.get(entityId);
+    if (target && target.timer !== null) clearTimeout(target.timer);
+    this._repeatTargets.delete(entityId);
+  }
+
+  _repeatTargetActive(target, state) {
+    if (!['playing', 'paused', 'buffering'].includes(state?.state)) return false;
+    const attrs = state.attributes || {};
+    if (target.inferred) {
+      if (!attrs.active_queue || String(attrs.active_queue) !== target.queueId) return false;
+      if (['off', 'one', 'all'].includes(attrs.repeat) &&
+          attrs.repeat !== (target.count === Infinity ? 'all' : 'off')) return false;
+      const identity = this._repeatMediaIdentity(attrs.media_content_id);
+      return !identity || target.identities.has(identity);
+    }
+    const matched = this._findMatchingLink(attrs.media_content_id, attrs.media_title);
+    // Some players do not expose recognizable media metadata. In that case,
+    // their active state is the best available evidence.
+    return !matched || target.urls.has(matched.url);
+  }
+
+  _syncRepeatTargets(entityId, state) {
+    if (this._expireInferredRepeat(entityId)) return;
+    const target = this._repeatTargets.get(entityId);
+    if (!target) return;
+    if (this._repeatTargetActive(target, state)) {
+      target.seenActive = true;
+      if (target.timer !== null) {
+        clearTimeout(target.timer);
+        target.timer = null;
+      }
+      return;
+    }
+    if (target.timer !== null) return;
+    // Allow time for the first track to start and for brief idle states
+    // between tracks. Clear only if the latest state is still inactive
+    // or identifies a different known track.
+    target.timer = setTimeout(() => {
+      if (this._repeatTargets.get(entityId) !== target) return;
+      target.timer = null;
+      if (!this._repeatTargetActive(target, this._hass?.states[entityId])) {
+        this._clearRepeatTargets(entityId);
+      }
+      this._update();
+    }, target.seenActive ? 1500 : 15000);
+  }
+
+  _syncRepeatMarker(button, target) {
+    const marker = button.children[2];
+    const url = button.dataset.stationUrl;
+    const repeated = target?.inferred
+      ? target.identities.has(button._jukeboxRepeatIdentity ??= this._localMediaIdentity(url))
+      : target?.urls.has(url);
+    const count = repeated ? target.count : 1;
+    if (marker.hidden !== (count === 1)) marker.hidden = count === 1;
+    if (count === 1 || marker.dataset.repeatCount === String(count)) return;
+    marker.dataset.repeatCount = String(count);
+    marker.children[0].hidden = count !== Infinity;
+    marker.children[1].hidden = count === Infinity;
+    marker.children[1].textContent = count === Infinity ? '' : count + '×';
+    const label = count === Infinity ? 'Repeat indefinitely' : 'Repeat ' + count + ' times';
+    marker.title = label;
+    this._setChangedAttribute(marker, 'aria-label', label);
+  }
+
   _update() {
     if (!this._built || !this._hass) return;
 
     // Track background speakers too, so switching tabs never erases their
     // state and stops/external station changes are reflected when returning.
     for (const { entity } of this._entityConfigs) {
-      this._syncStationSelection(entity, this._hass.states[entity]);
+      const player = this._hass.states[entity];
+      this._syncStationSelection(entity, player);
+      this._syncRepeatTargets(entity, player);
     }
 
     let state = this._hass.states[this._selectedSpeaker];
@@ -2088,6 +2680,8 @@ class JukeboxCard extends HTMLElement {
     }
 
     this._syncMediaSelection();
+    const repeatTarget = this._repeatTargets.get(this._selectedSpeaker);
+    for (const button of this._musicButtons) this._syncRepeatMarker(button, repeatTarget);
     for (const buttons of [this._stationButtons || [], this._musicButtons]) {
       for (const button of buttons) {
         const active = Boolean(selectedUrl) && button.dataset.stationUrl === selectedUrl;
@@ -2097,6 +2691,7 @@ class JukeboxCard extends HTMLElement {
         }
       }
     }
+    this._syncRepeatQueuePolling();
   }
 
   _styles() {
@@ -2528,6 +3123,7 @@ class JukeboxCard extends HTMLElement {
          and repeat separate, without nested interactive elements. */
       .jukebox-media-selection-bar {
         position: relative;
+        container-type: inline-size;
         display: flex;
         align-items: stretch;
         width: 100%;
@@ -2570,6 +3166,40 @@ class JukeboxCard extends HTMLElement {
         flex: 0 0 auto;
         padding-inline-start: 12px;
         color: var(--secondary-text-color, #666);
+      }
+
+      .jukebox-media-repeat-count {
+        flex: 0 0 28px;
+        width: 28px;
+        padding: 0;
+        justify-content: center;
+        white-space: nowrap;
+        font-size: 13px;
+        font-weight: 500;
+      }
+
+      /* Keep the play icon centered in the full row at ordinary widths.
+         In narrower cards center it in the remaining playback area so the
+         repeat controls never cover it. */
+      @container (max-width: 240px) {
+        .jukebox-media-selection-bar.jukebox-repeat-options > .jukebox-media-play-selected {
+          position: relative;
+        }
+      }
+
+      @container (max-width: 180px) {
+        .jukebox-media-repeat-count {
+          flex-basis: 24px;
+          width: 24px;
+          font-size: 12px;
+        }
+        .jukebox-media-repeat:not(.jukebox-media-repeat-count) {
+          padding-inline: 4px;
+        }
+        .jukebox-media-selection-bar.jukebox-repeat-options > .jukebox-media-play-selected {
+          min-width: 32px;
+          padding-inline: 0;
+        }
       }
 
       .jukebox-media-repeat[aria-pressed="true"] {
@@ -2701,6 +3331,28 @@ class JukeboxCard extends HTMLElement {
       .jukebox-music-row ha-icon {
         flex: 0 0 auto;
         --mdc-icon-size: 20px;
+      }
+
+      .jukebox-music-repeat-marker {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        flex: 0 0 auto;
+        min-width: 20px;
+        line-height: 20px;
+        color: var(--primary-color, #039be5);
+        font-size: 12px;
+        font-weight: 500;
+        white-space: nowrap;
+      }
+
+      .jukebox-music-row.active > .jukebox-music-repeat-marker {
+        color: var(--jukebox-active-text-color, var(--primary-color, #039be5));
+      }
+
+      .jukebox-music-row[role="checkbox"] > .jukebox-music-repeat-marker,
+      .jukebox-order-editing .jukebox-music-repeat-marker {
+        display: none;
       }
 
       .jukebox-music-name {
